@@ -9,12 +9,15 @@ single-process bot.
 import json
 import os
 import time
+
 import aiosqlite
+
 
 # On Railway we point this at a mounted Volume (e.g. /app/data/bleedclone.sqlite3)
 # so the database survives redeploys. Locally, it just defaults to a file in
 # this folder.
 DB_PATH = os.getenv("DB_PATH", "bleedclone.sqlite3")
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS guild_config (
@@ -367,28 +370,35 @@ class Database:
     async def connect(self):
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = aiosqlite.Row
+
         await self.conn.executescript(SCHEMA)
         await self.conn.commit()
+
         await self._migrate()
 
     async def _migrate(self):
         """Add columns to tables that already existed before this field was
-        introduced. CREATE TABLE IF NOT EXISTS only creates missing tables,
-        it never alters existing ones, so new columns need to be added here."""
+        introduced."""
+
         migrations = [
-            # Prefix exists in current schemas, but add it for databases created
-            # by an older/custom build that did not have the column.
             ("guild_config", "prefix", "TEXT DEFAULT ','"),
             ("guild_config", "jail_role_id", "INTEGER"),
             ("guild_config", "jail_channel_id", "INTEGER"),
+
             ("giveaways", "description", "TEXT"),
             ("giveaways", "thumbnail_url", "TEXT"),
             ("giveaways", "image_url", "TEXT"),
             ("giveaways", "required_roles", "TEXT"),
-            ("guild_config", "voicemaster_default_name", "TEXT DEFAULT '{user}''s Channel'"),
+
+            (
+                "guild_config",
+                "voicemaster_default_name",
+                "TEXT DEFAULT '{user}''s Channel'",
+            ),
             ("guild_config", "voicemaster_default_bitrate", "INTEGER"),
             ("guild_config", "voicemaster_default_region", "TEXT"),
             ("guild_config", "voicemaster_join_role_id", "INTEGER"),
+
             ("guild_config", "starboard_locked", "INTEGER DEFAULT 0"),
             ("guild_config", "starboard_emoji", "TEXT DEFAULT '⭐'"),
             ("guild_config", "starboard_selfstar", "INTEGER DEFAULT 1"),
@@ -396,81 +406,107 @@ class Database:
             ("guild_config", "starboard_timestamp", "INTEGER DEFAULT 1"),
             ("guild_config", "starboard_jumpurl", "INTEGER DEFAULT 1"),
             ("guild_config", "starboard_attachments", "INTEGER DEFAULT 1"),
+
             ("guild_config", "booster_base_role_id", "INTEGER"),
             ("guild_config", "booster_award_role_id", "INTEGER"),
+
             ("guild_config", "vanity_phrase", "TEXT"),
             ("guild_config", "vanity_message", "TEXT"),
             ("guild_config", "vanity_award_channel_id", "INTEGER"),
+
             ("guild_config", "content_filter_enabled", "INTEGER DEFAULT 0"),
             ("guild_config", "content_filter_log_channel_id", "INTEGER"),
             ("guild_config", "content_filter_action", "TEXT DEFAULT 'delete'"),
+
             ("guild_config", "image_mute_role_id", "INTEGER"),
             ("guild_config", "reaction_mute_role_id", "INTEGER"),
+
             ("jailed_members", "jail_until", "INTEGER"),
         ]
+
         for table, column, coltype in migrations:
             try:
-                await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")
+                await self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {coltype}"
+                )
                 await self.conn.commit()
             except aiosqlite.OperationalError:
-                pass  # column already exists
+                # Column already exists.
+                pass
 
-        # Bot 38 changed the word filter from per-server to global. Copy the
-        # existing Bot 37 words forward once so upgrading does not silently
-        # lose every word that was already configured. INSERT OR IGNORE makes
-        # this safe to run every startup.
+        # Copy old per-server filter words into the global filter table.
         await self.conn.execute(
             "INSERT OR IGNORE INTO global_filter_words (word) "
-            "SELECT word FROM filter_words WHERE word IS NOT NULL AND TRIM(word) != ''"
+            "SELECT word FROM filter_words "
+            "WHERE word IS NOT NULL AND TRIM(word) != ''"
         )
         await self.conn.commit()
 
-    # ---------- guild config ----------
+    # ============================================================
+    # GUILD CONFIG
+    # ============================================================
 
     async def get_guild_config(self, guild_id: int) -> aiosqlite.Row:
-    cur = await self.conn.execute(
-        "SELECT * FROM guild_config WHERE guild_id = ?", (guild_id,)
-    )
-    row = await cur.fetchone()
-
-    if row is None:
-        # Safe if multiple tasks try to create the same guild at once.
-        # Does not modify or delete any existing data.
-        await self.conn.execute(
-            "INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)",
-            (guild_id,),
-        )
-        await self.conn.commit()
-
         cur = await self.conn.execute(
-            "SELECT * FROM guild_config WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM guild_config WHERE guild_id = ?",
+            (guild_id,),
         )
         row = await cur.fetchone()
 
-    return row
+        if row is None:
+            await self.conn.execute(
+                "INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)",
+                (guild_id,),
+            )
+            await self.conn.commit()
+
+            cur = await self.conn.execute(
+                "SELECT * FROM guild_config WHERE guild_id = ?",
+                (guild_id,),
+            )
+            row = await cur.fetchone()
+
+        return row
 
     async def set_guild_config(self, guild_id: int, **fields):
-        await self.get_guild_config(guild_id)  # ensure row exists
+        if not fields:
+            return
+
+        await self.get_guild_config(guild_id)
+
         cols = ", ".join(f"{k} = ?" for k in fields)
         values = list(fields.values()) + [guild_id]
+
         await self.conn.execute(
-            f"UPDATE guild_config SET {cols} WHERE guild_id = ?", values
+            f"UPDATE guild_config SET {cols} WHERE guild_id = ?",
+            values,
         )
         await self.conn.commit()
 
-    # ---------- warnings ----------
+    # ============================================================
+    # WARNINGS
+    # ============================================================
 
     async def add_warning(self, guild_id, user_id, moderator_id, reason):
         await self.conn.execute(
-            "INSERT INTO warnings (guild_id, user_id, moderator_id, reason, created_at) "
+            "INSERT INTO warnings "
+            "(guild_id, user_id, moderator_id, reason, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (guild_id, user_id, moderator_id, reason, int(time.time())),
+            (
+                guild_id,
+                user_id,
+                moderator_id,
+                reason,
+                int(time.time()),
+            ),
         )
         await self.conn.commit()
 
     async def get_warnings(self, guild_id, user_id):
         cur = await self.conn.execute(
-            "SELECT * FROM warnings WHERE guild_id = ? AND user_id = ? ORDER BY created_at DESC",
+            "SELECT * FROM warnings "
+            "WHERE guild_id = ? AND user_id = ? "
+            "ORDER BY created_at DESC",
             (guild_id, user_id),
         )
         return await cur.fetchall()
@@ -482,188 +518,361 @@ class Database:
         )
         await self.conn.commit()
 
-    # ---------- autoresponders ----------
+    # ============================================================
+    # AUTORESPONDERS
+    # ============================================================
 
-    async def add_autoresponder(self, guild_id, trigger, response, exact_match=False):
+    async def add_autoresponder(
+        self,
+        guild_id,
+        trigger,
+        response,
+        exact_match=False,
+    ):
         await self.conn.execute(
-            "INSERT INTO autoresponders (guild_id, trigger, response, exact_match) "
+            "INSERT INTO autoresponders "
+            "(guild_id, trigger, response, exact_match) "
             "VALUES (?, ?, ?, ?)",
-            (guild_id, trigger.lower(), response, int(exact_match)),
+            (
+                guild_id,
+                trigger.lower(),
+                response,
+                int(exact_match),
+            ),
         )
         await self.conn.commit()
 
     async def remove_autoresponder(self, guild_id, trigger):
         await self.conn.execute(
-            "DELETE FROM autoresponders WHERE guild_id = ? AND trigger = ?",
+            "DELETE FROM autoresponders "
+            "WHERE guild_id = ? AND trigger = ?",
             (guild_id, trigger.lower()),
         )
         await self.conn.commit()
 
     async def get_autoresponders(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT * FROM autoresponders WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM autoresponders WHERE guild_id = ?",
+            (guild_id,),
         )
         return await cur.fetchall()
 
-    # ---------- reaction roles ----------
+    # ============================================================
+    # REACTION ROLES
+    # ============================================================
 
-    async def add_reaction_role(self, guild_id, message_id, channel_id, emoji, role_id):
+    async def add_reaction_role(
+        self,
+        guild_id,
+        message_id,
+        channel_id,
+        emoji,
+        role_id,
+    ):
         await self.conn.execute(
-            "INSERT INTO reaction_roles (guild_id, message_id, channel_id, emoji, role_id) "
+            "INSERT INTO reaction_roles "
+            "(guild_id, message_id, channel_id, emoji, role_id) "
             "VALUES (?, ?, ?, ?, ?)",
-            (guild_id, message_id, channel_id, emoji, role_id),
+            (
+                guild_id,
+                message_id,
+                channel_id,
+                emoji,
+                role_id,
+            ),
         )
         await self.conn.commit()
 
     async def remove_reaction_role(self, message_id, emoji):
         await self.conn.execute(
-            "DELETE FROM reaction_roles WHERE message_id = ? AND emoji = ?",
+            "DELETE FROM reaction_roles "
+            "WHERE message_id = ? AND emoji = ?",
             (message_id, emoji),
         )
         await self.conn.commit()
 
     async def get_reaction_role(self, message_id, emoji):
         cur = await self.conn.execute(
-            "SELECT * FROM reaction_roles WHERE message_id = ? AND emoji = ?",
+            "SELECT * FROM reaction_roles "
+            "WHERE message_id = ? AND emoji = ?",
             (message_id, emoji),
         )
         return await cur.fetchone()
 
     async def get_reaction_roles_for_guild(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT * FROM reaction_roles WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM reaction_roles WHERE guild_id = ?",
+            (guild_id,),
         )
         return await cur.fetchall()
 
     async def remove_reaction_roles_for_message(self, message_id):
-        await self.conn.execute("DELETE FROM reaction_roles WHERE message_id = ?", (message_id,))
+        await self.conn.execute(
+            "DELETE FROM reaction_roles WHERE message_id = ?",
+            (message_id,),
+        )
         await self.conn.commit()
 
     async def reset_reaction_roles(self, guild_id):
-        await self.conn.execute("DELETE FROM reaction_roles WHERE guild_id = ?", (guild_id,))
+        await self.conn.execute(
+            "DELETE FROM reaction_roles WHERE guild_id = ?",
+            (guild_id,),
+        )
         await self.conn.commit()
 
-    # ---------- button roles ----------
+    # ============================================================
+    # BUTTON ROLES
+    # ============================================================
 
-    async def add_button_role(self, guild_id, message_id, channel_id, label, role_id, custom_id):
+    async def add_button_role(
+        self,
+        guild_id,
+        message_id,
+        channel_id,
+        label,
+        role_id,
+        custom_id,
+    ):
         await self.conn.execute(
-            "INSERT INTO button_roles (guild_id, message_id, channel_id, label, role_id, custom_id) "
+            "INSERT INTO button_roles "
+            "(guild_id, message_id, channel_id, label, role_id, custom_id) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (guild_id, message_id, channel_id, label, role_id, custom_id),
+            (
+                guild_id,
+                message_id,
+                channel_id,
+                label,
+                role_id,
+                custom_id,
+            ),
         )
         await self.conn.commit()
 
     async def get_button_role(self, custom_id):
         cur = await self.conn.execute(
-            "SELECT * FROM button_roles WHERE custom_id = ?", (custom_id,)
+            "SELECT * FROM button_roles WHERE custom_id = ?",
+            (custom_id,),
         )
         return await cur.fetchone()
 
     async def get_all_button_roles(self):
-        cur = await self.conn.execute("SELECT * FROM button_roles")
+        cur = await self.conn.execute(
+            "SELECT * FROM button_roles"
+        )
         return await cur.fetchall()
 
     async def get_button_roles_for_guild(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT * FROM button_roles WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM button_roles WHERE guild_id = ?",
+            (guild_id,),
         )
         return await cur.fetchall()
 
     async def remove_button_role(self, custom_id):
-        await self.conn.execute("DELETE FROM button_roles WHERE custom_id = ?", (custom_id,))
+        await self.conn.execute(
+            "DELETE FROM button_roles WHERE custom_id = ?",
+            (custom_id,),
+        )
         await self.conn.commit()
 
     async def remove_button_roles_for_message(self, message_id):
-        await self.conn.execute("DELETE FROM button_roles WHERE message_id = ?", (message_id,))
+        await self.conn.execute(
+            "DELETE FROM button_roles WHERE message_id = ?",
+            (message_id,),
+        )
         await self.conn.commit()
 
     async def reset_button_roles(self, guild_id):
-        await self.conn.execute("DELETE FROM button_roles WHERE guild_id = ?", (guild_id,))
+        await self.conn.execute(
+            "DELETE FROM button_roles WHERE guild_id = ?",
+            (guild_id,),
+        )
         await self.conn.commit()
 
-    # ---------- starboard ----------
+    # ============================================================
+    # STARBOARD
+    # ============================================================
 
     async def get_starboard_post(self, original_message_id):
         cur = await self.conn.execute(
-            "SELECT * FROM starboard_posts WHERE original_message_id = ?",
+            "SELECT * FROM starboard_posts "
+            "WHERE original_message_id = ?",
             (original_message_id,),
         )
         return await cur.fetchone()
 
-    async def upsert_starboard_post(self, guild_id, original_message_id, starboard_message_id, star_count):
-        existing = await self.get_starboard_post(original_message_id)
+    async def upsert_starboard_post(
+        self,
+        guild_id,
+        original_message_id,
+        starboard_message_id,
+        star_count,
+    ):
+        existing = await self.get_starboard_post(
+            original_message_id
+        )
+
         if existing:
             await self.conn.execute(
-                "UPDATE starboard_posts SET star_count = ? WHERE original_message_id = ?",
-                (star_count, original_message_id),
+                "UPDATE starboard_posts "
+                "SET star_count = ?, starboard_message_id = ? "
+                "WHERE original_message_id = ?",
+                (
+                    star_count,
+                    starboard_message_id,
+                    original_message_id,
+                ),
             )
         else:
             await self.conn.execute(
-                "INSERT INTO starboard_posts (guild_id, original_message_id, starboard_message_id, star_count) "
+                "INSERT INTO starboard_posts "
+                "(guild_id, original_message_id, "
+                "starboard_message_id, star_count) "
                 "VALUES (?, ?, ?, ?)",
-                (guild_id, original_message_id, starboard_message_id, star_count),
+                (
+                    guild_id,
+                    original_message_id,
+                    starboard_message_id,
+                    star_count,
+                ),
             )
+
         await self.conn.commit()
 
-    # ---------- tickets ----------
+    # ============================================================
+    # TICKETS
+    # ============================================================
 
-    async def add_ticket_panel(self, guild_id, channel_id, message_id, category_id,
-                                support_role_id, title, description, button_label, custom_id):
+    async def add_ticket_panel(
+        self,
+        guild_id,
+        channel_id,
+        message_id,
+        category_id,
+        support_role_id,
+        title,
+        description,
+        button_label,
+        custom_id,
+    ):
         await self.conn.execute(
-            "INSERT INTO ticket_panels (guild_id, channel_id, message_id, category_id, "
-            "support_role_id, panel_title, panel_description, button_label, custom_id) "
+            "INSERT INTO ticket_panels "
+            "(guild_id, channel_id, message_id, category_id, "
+            "support_role_id, panel_title, panel_description, "
+            "button_label, custom_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (guild_id, channel_id, message_id, category_id, support_role_id,
-             title, description, button_label, custom_id),
+            (
+                guild_id,
+                channel_id,
+                message_id,
+                category_id,
+                support_role_id,
+                title,
+                description,
+                button_label,
+                custom_id,
+            ),
         )
         await self.conn.commit()
 
     async def get_ticket_panel(self, custom_id):
         cur = await self.conn.execute(
-            "SELECT * FROM ticket_panels WHERE custom_id = ?", (custom_id,)
+            "SELECT * FROM ticket_panels WHERE custom_id = ?",
+            (custom_id,),
         )
         return await cur.fetchone()
 
-    async def create_ticket(self, guild_id, channel_id, owner_id, panel_id):
+    async def create_ticket(
+        self,
+        guild_id,
+        channel_id,
+        owner_id,
+        panel_id,
+    ):
         await self.conn.execute(
-            "INSERT INTO tickets (guild_id, channel_id, owner_id, panel_id, created_at) "
+            "INSERT INTO tickets "
+            "(guild_id, channel_id, owner_id, panel_id, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (guild_id, channel_id, owner_id, panel_id, int(time.time())),
+            (
+                guild_id,
+                channel_id,
+                owner_id,
+                panel_id,
+                int(time.time()),
+            ),
         )
         await self.conn.commit()
 
     async def get_ticket(self, channel_id):
         cur = await self.conn.execute(
-            "SELECT * FROM tickets WHERE channel_id = ?", (channel_id,)
+            "SELECT * FROM tickets WHERE channel_id = ?",
+            (channel_id,),
         )
         return await cur.fetchone()
 
     async def close_ticket(self, channel_id):
         await self.conn.execute(
-            "UPDATE tickets SET status = 'closed' WHERE channel_id = ?", (channel_id,)
+            "UPDATE tickets SET status = 'closed' "
+            "WHERE channel_id = ?",
+            (channel_id,),
         )
         await self.conn.commit()
 
-    async def get_open_ticket_for_user(self, guild_id, owner_id, panel_id):
+    async def get_open_ticket_for_user(
+        self,
+        guild_id,
+        owner_id,
+        panel_id,
+    ):
         cur = await self.conn.execute(
-            "SELECT * FROM tickets WHERE guild_id = ? AND owner_id = ? AND panel_id = ? AND status = 'open'",
-            (guild_id, owner_id, panel_id),
+            "SELECT * FROM tickets "
+            "WHERE guild_id = ? "
+            "AND owner_id = ? "
+            "AND panel_id = ? "
+            "AND status = 'open'",
+            (
+                guild_id,
+                owner_id,
+                panel_id,
+            ),
         )
         return await cur.fetchone()
 
-    # ---------- giveaways ----------
+    # ============================================================
+    # GIVEAWAYS
+    # ============================================================
 
-    async def create_giveaway(self, guild_id, channel_id, message_id, prize, winner_count, host_id, end_time):
+    async def create_giveaway(
+        self,
+        guild_id,
+        channel_id,
+        message_id,
+        prize,
+        winner_count,
+        host_id,
+        end_time,
+    ):
         await self.conn.execute(
-            "INSERT INTO giveaways (guild_id, channel_id, message_id, prize, winner_count, host_id, end_time) "
+            "INSERT INTO giveaways "
+            "(guild_id, channel_id, message_id, prize, "
+            "winner_count, host_id, end_time) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (guild_id, channel_id, message_id, prize, winner_count, host_id, end_time),
+            (
+                guild_id,
+                channel_id,
+                message_id,
+                prize,
+                winner_count,
+                host_id,
+                end_time,
+            ),
         )
         await self.conn.commit()
 
     async def get_giveaway(self, message_id):
         cur = await self.conn.execute(
-            "SELECT * FROM giveaways WHERE message_id = ?", (message_id,)
+            "SELECT * FROM giveaways WHERE message_id = ?",
+            (message_id,),
         )
         return await cur.fetchone()
 
@@ -675,792 +884,1331 @@ class Database:
 
     async def get_active_giveaways_for_guild(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT * FROM giveaways WHERE ended = 0 AND guild_id = ?", (guild_id,)
+            "SELECT * FROM giveaways "
+            "WHERE ended = 0 AND guild_id = ?",
+            (guild_id,),
         )
         return await cur.fetchall()
 
     async def edit_giveaway(self, message_id, **fields):
+        if not fields:
+            return
+
         cols = ", ".join(f"{k} = ?" for k in fields)
         values = list(fields.values()) + [message_id]
+
         await self.conn.execute(
-            f"UPDATE giveaways SET {cols} WHERE message_id = ?", values
+            f"UPDATE giveaways SET {cols} WHERE message_id = ?",
+            values,
         )
         await self.conn.commit()
 
     async def delete_giveaway(self, message_id):
         await self.conn.execute(
-            "DELETE FROM giveaway_entries WHERE giveaway_id = (SELECT id FROM giveaways WHERE message_id = ?)",
+            "DELETE FROM giveaway_entries "
+            "WHERE giveaway_id = "
+            "(SELECT id FROM giveaways WHERE message_id = ?)",
             (message_id,),
         )
-        await self.conn.execute("DELETE FROM giveaways WHERE message_id = ?", (message_id,))
+
+        await self.conn.execute(
+            "DELETE FROM giveaways WHERE message_id = ?",
+            (message_id,),
+        )
+
         await self.conn.commit()
 
     async def end_giveaway(self, message_id):
         await self.conn.execute(
-            "UPDATE giveaways SET ended = 1 WHERE message_id = ?", (message_id,)
+            "UPDATE giveaways SET ended = 1 "
+            "WHERE message_id = ?",
+            (message_id,),
         )
         await self.conn.commit()
 
     async def add_giveaway_entry(self, giveaway_id, user_id):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO giveaway_entries (giveaway_id, user_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO giveaway_entries "
+            "(giveaway_id, user_id) VALUES (?, ?)",
             (giveaway_id, user_id),
         )
         await self.conn.commit()
 
     async def remove_giveaway_entry(self, giveaway_id, user_id):
         await self.conn.execute(
-            "DELETE FROM giveaway_entries WHERE giveaway_id = ? AND user_id = ?",
+            "DELETE FROM giveaway_entries "
+            "WHERE giveaway_id = ? AND user_id = ?",
             (giveaway_id, user_id),
         )
         await self.conn.commit()
 
     async def get_giveaway_entrants(self, giveaway_id):
         cur = await self.conn.execute(
-            "SELECT user_id FROM giveaway_entries WHERE giveaway_id = ?", (giveaway_id,)
+            "SELECT user_id FROM giveaway_entries "
+            "WHERE giveaway_id = ?",
+            (giveaway_id,),
         )
         rows = await cur.fetchall()
-        return [r["user_id"] for r in rows]
+
+        return [row["user_id"] for row in rows]
 
     async def has_entered_giveaway(self, giveaway_id, user_id):
         cur = await self.conn.execute(
-            "SELECT 1 FROM giveaway_entries WHERE giveaway_id = ? AND user_id = ?",
+            "SELECT 1 FROM giveaway_entries "
+            "WHERE giveaway_id = ? AND user_id = ?",
             (giveaway_id, user_id),
         )
         return (await cur.fetchone()) is not None
 
-    # ---------- voicemaster ----------
+    # ============================================================
+    # VOICEMASTER
+    # ============================================================
 
-    async def add_voicemaster_channel(self, channel_id, guild_id, owner_id):
+    async def add_voicemaster_channel(
+        self,
+        channel_id,
+        guild_id,
+        owner_id,
+    ):
         await self.conn.execute(
-            "INSERT INTO voicemaster_channels (channel_id, guild_id, owner_id) VALUES (?, ?, ?)",
-            (channel_id, guild_id, owner_id),
+            "INSERT INTO voicemaster_channels "
+            "(channel_id, guild_id, owner_id) "
+            "VALUES (?, ?, ?)",
+            (
+                channel_id,
+                guild_id,
+                owner_id,
+            ),
         )
         await self.conn.commit()
 
     async def remove_voicemaster_channel(self, channel_id):
         await self.conn.execute(
-            "DELETE FROM voicemaster_channels WHERE channel_id = ?", (channel_id,)
+            "DELETE FROM voicemaster_channels "
+            "WHERE channel_id = ?",
+            (channel_id,),
         )
         await self.conn.commit()
 
     async def get_voicemaster_channel(self, channel_id):
         cur = await self.conn.execute(
-            "SELECT * FROM voicemaster_channels WHERE channel_id = ?", (channel_id,)
+            "SELECT * FROM voicemaster_channels "
+            "WHERE channel_id = ?",
+            (channel_id,),
         )
         return await cur.fetchone()
 
-    # ---------- antinuke ----------
+    # ============================================================
+    # ANTINUKE
+    # ============================================================
 
     async def get_antinuke_config(self, guild_id: int):
         cur = await self.conn.execute(
-            "SELECT * FROM antinuke_config WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM antinuke_config "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
+
         row = await cur.fetchone()
+
         if row is None:
             await self.conn.execute(
-    "INSERT OR IGNORE INTO antinuke_config (guild_id) VALUES (?)", (guild_id,)
-)
+                "INSERT OR IGNORE INTO antinuke_config "
+                "(guild_id) VALUES (?)",
+                (guild_id,),
             )
             await self.conn.commit()
+
             cur = await self.conn.execute(
-                "SELECT * FROM antinuke_config WHERE guild_id = ?", (guild_id,)
+                "SELECT * FROM antinuke_config "
+                "WHERE guild_id = ?",
+                (guild_id,),
             )
             row = await cur.fetchone()
+
         return row
 
     async def set_antinuke_config(self, guild_id: int, **fields):
+        if not fields:
+            return
+
         await self.get_antinuke_config(guild_id)
+
         cols = ", ".join(f"{k} = ?" for k in fields)
         values = list(fields.values()) + [guild_id]
+
         await self.conn.execute(
-            f"UPDATE antinuke_config SET {cols} WHERE guild_id = ?", values
+            f"UPDATE antinuke_config SET {cols} "
+            "WHERE guild_id = ?",
+            values,
         )
         await self.conn.commit()
 
     async def antinuke_whitelist_add(self, guild_id, user_id):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO antinuke_whitelist (guild_id, user_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO antinuke_whitelist "
+            "(guild_id, user_id) VALUES (?, ?)",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
     async def antinuke_whitelist_remove(self, guild_id, user_id):
         await self.conn.execute(
-            "DELETE FROM antinuke_whitelist WHERE guild_id = ? AND user_id = ?",
+            "DELETE FROM antinuke_whitelist "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
     async def antinuke_whitelist_list(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT user_id FROM antinuke_whitelist WHERE guild_id = ?", (guild_id,)
+            "SELECT user_id FROM antinuke_whitelist "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
         rows = await cur.fetchall()
-        return [r["user_id"] for r in rows]
+
+        return [row["user_id"] for row in rows]
 
     async def antinuke_is_whitelisted(self, guild_id, user_id):
         cur = await self.conn.execute(
-            "SELECT 1 FROM antinuke_whitelist WHERE guild_id = ? AND user_id = ?",
+            "SELECT 1 FROM antinuke_whitelist "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         return (await cur.fetchone()) is not None
 
-    # ---------- antiraid ----------
+    # ============================================================
+    # ANTIRAID
+    # ============================================================
 
     async def get_antiraid_config(self, guild_id: int):
         cur = await self.conn.execute(
-            "SELECT * FROM antiraid_config WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM antiraid_config "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
+
         row = await cur.fetchone()
+
         if row is None:
             await self.conn.execute(
-    "INSERT OR IGNORE INTO antiraid_config (guild_id) VALUES (?)", (guild_id,)
-)
+                "INSERT OR IGNORE INTO antiraid_config "
+                "(guild_id) VALUES (?)",
+                (guild_id,),
             )
             await self.conn.commit()
+
             cur = await self.conn.execute(
-                "SELECT * FROM antiraid_config WHERE guild_id = ?", (guild_id,)
+                "SELECT * FROM antiraid_config "
+                "WHERE guild_id = ?",
+                (guild_id,),
             )
             row = await cur.fetchone()
+
         return row
 
     async def set_antiraid_config(self, guild_id: int, **fields):
+        if not fields:
+            return
+
         await self.get_antiraid_config(guild_id)
+
         cols = ", ".join(f"{k} = ?" for k in fields)
         values = list(fields.values()) + [guild_id]
+
         await self.conn.execute(
-            f"UPDATE antiraid_config SET {cols} WHERE guild_id = ?", values
+            f"UPDATE antiraid_config SET {cols} "
+            "WHERE guild_id = ?",
+            values,
         )
         await self.conn.commit()
 
     async def antiraid_whitelist_add(self, guild_id, user_id):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO antiraid_whitelist (guild_id, user_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO antiraid_whitelist "
+            "(guild_id, user_id) VALUES (?, ?)",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
     async def antiraid_whitelist_remove(self, guild_id, user_id):
         await self.conn.execute(
-            "DELETE FROM antiraid_whitelist WHERE guild_id = ? AND user_id = ?",
+            "DELETE FROM antiraid_whitelist "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
     async def antiraid_whitelist_list(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT user_id FROM antiraid_whitelist WHERE guild_id = ?", (guild_id,)
+            "SELECT user_id FROM antiraid_whitelist "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
         rows = await cur.fetchall()
-        return [r["user_id"] for r in rows]
+
+        return [row["user_id"] for row in rows]
 
     async def antiraid_is_whitelisted(self, guild_id, user_id):
         cur = await self.conn.execute(
-            "SELECT 1 FROM antiraid_whitelist WHERE guild_id = ? AND user_id = ?",
+            "SELECT 1 FROM antiraid_whitelist "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         return (await cur.fetchone()) is not None
 
-    # ---------- filter ----------
+    # ============================================================
+    # FILTER
+    # ============================================================
 
     async def get_filter_config(self, guild_id: int):
         cur = await self.conn.execute(
-            "SELECT * FROM filter_config WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM filter_config "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
+
         row = await cur.fetchone()
+
         if row is None:
             await self.conn.execute(
-    "INSERT OR IGNORE INTO filter_config (guild_id) VALUES (?)", (guild_id,)
-)
+                "INSERT OR IGNORE INTO filter_config "
+                "(guild_id) VALUES (?)",
+                (guild_id,),
             )
             await self.conn.commit()
+
             cur = await self.conn.execute(
-                "SELECT * FROM filter_config WHERE guild_id = ?", (guild_id,)
+                "SELECT * FROM filter_config "
+                "WHERE guild_id = ?",
+                (guild_id,),
             )
             row = await cur.fetchone()
+
         return row
 
     async def set_filter_config(self, guild_id: int, **fields):
+        if not fields:
+            return
+
         await self.get_filter_config(guild_id)
+
         cols = ", ".join(f"{k} = ?" for k in fields)
         values = list(fields.values()) + [guild_id]
+
         await self.conn.execute(
-            f"UPDATE filter_config SET {cols} WHERE guild_id = ?", values
+            f"UPDATE filter_config SET {cols} "
+            "WHERE guild_id = ?",
+            values,
         )
         await self.conn.commit()
 
     async def add_filter_word(self, guild_id, word):
         await self.conn.execute(
-            "INSERT INTO filter_words (guild_id, word) VALUES (?, ?)",
+            "INSERT INTO filter_words (guild_id, word) "
+            "VALUES (?, ?)",
             (guild_id, word.lower()),
         )
         await self.conn.commit()
 
     async def remove_filter_word(self, guild_id, word):
         await self.conn.execute(
-            "DELETE FROM filter_words WHERE guild_id = ? AND word = ?",
+            "DELETE FROM filter_words "
+            "WHERE guild_id = ? AND word = ?",
             (guild_id, word.lower()),
         )
         await self.conn.commit()
 
     async def get_filter_words(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT word FROM filter_words WHERE guild_id = ?", (guild_id,)
+            "SELECT word FROM filter_words WHERE guild_id = ?",
+            (guild_id,),
         )
         rows = await cur.fetchall()
-        return [r["word"] for r in rows]
 
-    # ---------- staff roles ----------
+        return [row["word"] for row in rows]
+
+    # ============================================================
+    # STAFF ROLES
+    # ============================================================
 
     async def add_staff_role(self, guild_id, role_id):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO staff_roles (guild_id, role_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO staff_roles "
+            "(guild_id, role_id) VALUES (?, ?)",
             (guild_id, role_id),
         )
         await self.conn.commit()
 
     async def remove_staff_role(self, guild_id, role_id):
         await self.conn.execute(
-            "DELETE FROM staff_roles WHERE guild_id = ? AND role_id = ?",
+            "DELETE FROM staff_roles "
+            "WHERE guild_id = ? AND role_id = ?",
             (guild_id, role_id),
         )
         await self.conn.commit()
 
     async def list_staff_roles(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT role_id FROM staff_roles WHERE guild_id = ?", (guild_id,)
+            "SELECT role_id FROM staff_roles "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
         rows = await cur.fetchall()
-        return [r["role_id"] for r in rows]
+
+        return [row["role_id"] for row in rows]
 
     async def is_staff_member(self, guild_id, member) -> bool:
-        """True if this member has manage_guild perms, is admin, or holds a bound staff role."""
-        if member.guild_permissions.administrator or member.guild_permissions.manage_guild:
+        """True if member has Manage Server/Admin or a configured staff role."""
+        if (
+            member.guild_permissions.administrator
+            or member.guild_permissions.manage_guild
+        ):
             return True
-        staff_roles = await self.list_staff_roles(guild_id)
-        return any(r.id in staff_roles for r in member.roles)
 
-    # ---------- temp bans ----------
+        staff_roles = await self.list_staff_roles(guild_id)
+
+        return any(role.id in staff_roles for role in member.roles)
+
+    # ============================================================
+    # TEMP BANS
+    # ============================================================
 
     async def add_temp_ban(self, guild_id, user_id, unban_time):
         await self.conn.execute(
-            "INSERT INTO temp_bans (guild_id, user_id, unban_time) VALUES (?, ?, ?)",
-            (guild_id, user_id, unban_time),
+            "INSERT INTO temp_bans "
+            "(guild_id, user_id, unban_time) "
+            "VALUES (?, ?, ?)",
+            (
+                guild_id,
+                user_id,
+                unban_time,
+            ),
         )
         await self.conn.commit()
 
     async def get_expired_temp_bans(self, now: int):
         cur = await self.conn.execute(
-            "SELECT * FROM temp_bans WHERE unban_time <= ?", (now,)
+            "SELECT * FROM temp_bans "
+            "WHERE unban_time <= ?",
+            (now,),
         )
         return await cur.fetchall()
 
     async def remove_temp_ban(self, temp_ban_id):
         await self.conn.execute(
-            "DELETE FROM temp_bans WHERE id = ?", (temp_ban_id,)
+            "DELETE FROM temp_bans WHERE id = ?",
+            (temp_ban_id,),
         )
         await self.conn.commit()
 
-    # ---------- hardbans ----------
+    # ============================================================
+    # HARDBANS
+    # ============================================================
 
     async def add_hardban(self, guild_id, user_id, reason):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO hardbans (guild_id, user_id, reason) VALUES (?, ?, ?)",
-            (guild_id, user_id, reason),
+            "INSERT OR REPLACE INTO hardbans "
+            "(guild_id, user_id, reason) "
+            "VALUES (?, ?, ?)",
+            (
+                guild_id,
+                user_id,
+                reason,
+            ),
         )
         await self.conn.commit()
 
     async def remove_hardban(self, guild_id, user_id):
         await self.conn.execute(
-            "DELETE FROM hardbans WHERE guild_id = ? AND user_id = ?",
+            "DELETE FROM hardbans "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
     async def is_hardbanned(self, guild_id, user_id):
         cur = await self.conn.execute(
-            "SELECT 1 FROM hardbans WHERE guild_id = ? AND user_id = ?",
+            "SELECT 1 FROM hardbans "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         return (await cur.fetchone()) is not None
 
-    # ---------- jail ----------
+    # ============================================================
+    # JAIL
+    # ============================================================
 
-    async def set_jailed(self, guild_id, user_id, previous_roles_csv, jail_until=None):
+    async def set_jailed(
+        self,
+        guild_id,
+        user_id,
+        previous_roles_csv,
+        jail_until=None,
+    ):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO jailed_members (guild_id, user_id, previous_roles, jail_until) VALUES (?, ?, ?, ?)",
-            (guild_id, user_id, previous_roles_csv, jail_until),
+            "INSERT OR REPLACE INTO jailed_members "
+            "(guild_id, user_id, previous_roles, jail_until) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                guild_id,
+                user_id,
+                previous_roles_csv,
+                jail_until,
+            ),
         )
         await self.conn.commit()
 
     async def get_jailed(self, guild_id, user_id):
         cur = await self.conn.execute(
-            "SELECT * FROM jailed_members WHERE guild_id = ? AND user_id = ?",
+            "SELECT * FROM jailed_members "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         return await cur.fetchone()
 
     async def remove_jailed(self, guild_id, user_id):
         await self.conn.execute(
-            "DELETE FROM jailed_members WHERE guild_id = ? AND user_id = ?",
+            "DELETE FROM jailed_members "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
-    # ---------- command aliases ----------
+    # ============================================================
+    # COMMAND ALIASES
+    # ============================================================
 
     async def add_alias(self, guild_id, alias, command):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO command_aliases (guild_id, alias, command) VALUES (?, ?, ?)",
-            (guild_id, alias.lower(), command),
+            "INSERT OR REPLACE INTO command_aliases "
+            "(guild_id, alias, command) VALUES (?, ?, ?)",
+            (
+                guild_id,
+                alias.lower(),
+                command,
+            ),
         )
         await self.conn.commit()
 
     async def remove_alias(self, guild_id, alias):
         await self.conn.execute(
-            "DELETE FROM command_aliases WHERE guild_id = ? AND alias = ?",
+            "DELETE FROM command_aliases "
+            "WHERE guild_id = ? AND alias = ?",
             (guild_id, alias.lower()),
         )
         await self.conn.commit()
 
     async def get_alias(self, guild_id, alias):
         cur = await self.conn.execute(
-            "SELECT command FROM command_aliases WHERE guild_id = ? AND alias = ?",
+            "SELECT command FROM command_aliases "
+            "WHERE guild_id = ? AND alias = ?",
             (guild_id, alias.lower()),
         )
+
         row = await cur.fetchone()
+
         return row["command"] if row else None
 
     async def list_aliases(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT * FROM command_aliases WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM command_aliases "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
         return await cur.fetchall()
 
-    # ---------- afk ----------
+    # ============================================================
+    # AFK
+    # ============================================================
 
-    async def set_afk(self, guild_id, user_id, reason, set_at):
+    async def set_afk(
+        self,
+        guild_id,
+        user_id,
+        reason,
+        set_at,
+    ):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO afk_status (guild_id, user_id, reason, set_at) VALUES (?, ?, ?, ?)",
-            (guild_id, user_id, reason, set_at),
+            "INSERT OR REPLACE INTO afk_status "
+            "(guild_id, user_id, reason, set_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                guild_id,
+                user_id,
+                reason,
+                set_at,
+            ),
         )
         await self.conn.commit()
 
     async def get_afk(self, guild_id, user_id):
         cur = await self.conn.execute(
-            "SELECT * FROM afk_status WHERE guild_id = ? AND user_id = ?",
+            "SELECT * FROM afk_status "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         return await cur.fetchone()
 
     async def remove_afk(self, guild_id, user_id):
         await self.conn.execute(
-            "DELETE FROM afk_status WHERE guild_id = ? AND user_id = ?",
+            "DELETE FROM afk_status "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
-    # ---------- starboard ignore ----------
+    # ============================================================
+    # STARBOARD IGNORE
+    # ============================================================
 
     async def starboard_ignore_add(self, guild_id, channel_id):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO starboard_ignored (guild_id, channel_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO starboard_ignored "
+            "(guild_id, channel_id) VALUES (?, ?)",
             (guild_id, channel_id),
         )
         await self.conn.commit()
 
     async def starboard_ignore_remove(self, guild_id, channel_id):
         await self.conn.execute(
-            "DELETE FROM starboard_ignored WHERE guild_id = ? AND channel_id = ?",
+            "DELETE FROM starboard_ignored "
+            "WHERE guild_id = ? AND channel_id = ?",
             (guild_id, channel_id),
         )
         await self.conn.commit()
 
     async def starboard_ignore_list(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT channel_id FROM starboard_ignored WHERE guild_id = ?", (guild_id,)
+            "SELECT channel_id FROM starboard_ignored "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
         rows = await cur.fetchall()
-        return [r["channel_id"] for r in rows]
+
+        return [row["channel_id"] for row in rows]
 
     async def is_starboard_ignored(self, guild_id, channel_id):
         cur = await self.conn.execute(
-            "SELECT 1 FROM starboard_ignored WHERE guild_id = ? AND channel_id = ?",
+            "SELECT 1 FROM starboard_ignored "
+            "WHERE guild_id = ? AND channel_id = ?",
             (guild_id, channel_id),
         )
         return (await cur.fetchone()) is not None
 
-    # ---------- booster roles ----------
+    # ============================================================
+    # BOOSTER ROLES
+    # ============================================================
 
     async def set_booster_role(self, guild_id, user_id, role_id):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO booster_roles (guild_id, user_id, role_id) VALUES (?, ?, ?)",
-            (guild_id, user_id, role_id),
+            "INSERT OR REPLACE INTO booster_roles "
+            "(guild_id, user_id, role_id) VALUES (?, ?, ?)",
+            (
+                guild_id,
+                user_id,
+                role_id,
+            ),
         )
         await self.conn.commit()
 
     async def get_booster_role(self, guild_id, user_id):
         cur = await self.conn.execute(
-            "SELECT * FROM booster_roles WHERE guild_id = ? AND user_id = ?",
+            "SELECT * FROM booster_roles "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         return await cur.fetchone()
 
     async def remove_booster_role(self, guild_id, user_id):
         await self.conn.execute(
-            "DELETE FROM booster_roles WHERE guild_id = ? AND user_id = ?",
+            "DELETE FROM booster_roles "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
     async def list_booster_roles(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT * FROM booster_roles WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM booster_roles "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
         return await cur.fetchall()
 
-    # ---------- vanity ----------
+    # ============================================================
+    # VANITY
+    # ============================================================
 
     async def vanity_role_add(self, guild_id, role_id):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO vanity_roles (guild_id, role_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO vanity_roles "
+            "(guild_id, role_id) VALUES (?, ?)",
             (guild_id, role_id),
         )
         await self.conn.commit()
 
     async def vanity_role_remove(self, guild_id, role_id):
         await self.conn.execute(
-            "DELETE FROM vanity_roles WHERE guild_id = ? AND role_id = ?",
+            "DELETE FROM vanity_roles "
+            "WHERE guild_id = ? AND role_id = ?",
             (guild_id, role_id),
         )
         await self.conn.commit()
 
     async def vanity_role_list(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT role_id FROM vanity_roles WHERE guild_id = ?", (guild_id,)
+            "SELECT role_id FROM vanity_roles "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
         rows = await cur.fetchall()
-        return [r["role_id"] for r in rows]
+
+        return [row["role_id"] for row in rows]
 
     async def vanity_member_has(self, guild_id, user_id):
         cur = await self.conn.execute(
-            "SELECT 1 FROM vanity_members WHERE guild_id = ? AND user_id = ?",
+            "SELECT 1 FROM vanity_members "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         return (await cur.fetchone()) is not None
 
     async def vanity_member_set(self, guild_id, user_id):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO vanity_members (guild_id, user_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO vanity_members "
+            "(guild_id, user_id) VALUES (?, ?)",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
     async def vanity_member_clear(self, guild_id, user_id):
         await self.conn.execute(
-            "DELETE FROM vanity_members WHERE guild_id = ? AND user_id = ?",
+            "DELETE FROM vanity_members "
+            "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
         )
         await self.conn.commit()
 
-    # ---------- logging ----------
+    # ============================================================
+    # LOGGING
+    # ============================================================
 
-    async def set_log_channel(self, guild_id, category, channel_id):
+    async def set_log_channel(
+        self,
+        guild_id,
+        category,
+        channel_id,
+    ):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO log_config (guild_id, category, channel_id) VALUES (?, ?, ?)",
-            (guild_id, category, channel_id),
+            "INSERT OR REPLACE INTO log_config "
+            "(guild_id, category, channel_id) "
+            "VALUES (?, ?, ?)",
+            (
+                guild_id,
+                category,
+                channel_id,
+            ),
         )
         await self.conn.commit()
 
     async def remove_log_channel(self, guild_id, category):
         await self.conn.execute(
-            "DELETE FROM log_config WHERE guild_id = ? AND category = ?",
+            "DELETE FROM log_config "
+            "WHERE guild_id = ? AND category = ?",
             (guild_id, category),
         )
         await self.conn.commit()
 
     async def get_log_channel(self, guild_id, category):
         cur = await self.conn.execute(
-            "SELECT channel_id FROM log_config WHERE guild_id = ? AND category = ?",
+            "SELECT channel_id FROM log_config "
+            "WHERE guild_id = ? AND category = ?",
             (guild_id, category),
         )
+
         row = await cur.fetchone()
+
         return row["channel_id"] if row else None
 
     async def list_log_channels(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT * FROM log_config WHERE guild_id = ?", (guild_id,)
+            "SELECT * FROM log_config "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
         return await cur.fetchall()
 
     async def log_ignore_add(self, guild_id, channel_id):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO log_ignored (guild_id, channel_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO log_ignored "
+            "(guild_id, channel_id) VALUES (?, ?)",
             (guild_id, channel_id),
         )
         await self.conn.commit()
 
     async def log_ignore_remove(self, guild_id, channel_id):
         await self.conn.execute(
-            "DELETE FROM log_ignored WHERE guild_id = ? AND channel_id = ?",
+            "DELETE FROM log_ignored "
+            "WHERE guild_id = ? AND channel_id = ?",
             (guild_id, channel_id),
         )
         await self.conn.commit()
 
     async def log_ignore_list(self, guild_id):
         cur = await self.conn.execute(
-            "SELECT channel_id FROM log_ignored WHERE guild_id = ?", (guild_id,)
+            "SELECT channel_id FROM log_ignored "
+            "WHERE guild_id = ?",
+            (guild_id,),
         )
         rows = await cur.fetchall()
-        return [r["channel_id"] for r in rows]
+
+        return [row["channel_id"] for row in rows]
 
     async def is_log_ignored(self, guild_id, channel_id):
         cur = await self.conn.execute(
-            "SELECT 1 FROM log_ignored WHERE guild_id = ? AND channel_id = ?",
+            "SELECT 1 FROM log_ignored "
+            "WHERE guild_id = ? AND channel_id = ?",
             (guild_id, channel_id),
         )
         return (await cur.fetchone()) is not None
 
-    # ---------- fake permissions ----------
+    # ============================================================
+    # FAKE PERMISSIONS
+    # ============================================================
 
-    async def add_fake_permission(self, guild_id, role_id, permission):
+    async def add_fake_permission(
+        self,
+        guild_id,
+        role_id,
+        permission,
+    ):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO fake_permissions (guild_id, role_id, permission) VALUES (?, ?, ?)",
-            (guild_id, role_id, permission.lower()),
+            "INSERT OR IGNORE INTO fake_permissions "
+            "(guild_id, role_id, permission) "
+            "VALUES (?, ?, ?)",
+            (
+                guild_id,
+                role_id,
+                permission.lower(),
+            ),
         )
         await self.conn.commit()
 
-    async def remove_fake_permission(self, guild_id, role_id, permission):
+    async def remove_fake_permission(
+        self,
+        guild_id,
+        role_id,
+        permission,
+    ):
         await self.conn.execute(
-            "DELETE FROM fake_permissions WHERE guild_id = ? AND role_id = ? AND permission = ?",
-            (guild_id, role_id, permission.lower()),
+            "DELETE FROM fake_permissions "
+            "WHERE guild_id = ? "
+            "AND role_id = ? "
+            "AND permission = ?",
+            (
+                guild_id,
+                role_id,
+                permission.lower(),
+            ),
         )
         await self.conn.commit()
 
-    async def list_fake_permissions(self, guild_id, role_id=None):
+    async def list_fake_permissions(
+        self,
+        guild_id,
+        role_id=None,
+    ):
         if role_id:
             cur = await self.conn.execute(
-                "SELECT * FROM fake_permissions WHERE guild_id = ? AND role_id = ?",
-                (guild_id, role_id),
+                "SELECT * FROM fake_permissions "
+                "WHERE guild_id = ? AND role_id = ?",
+                (
+                    guild_id,
+                    role_id,
+                ),
             )
         else:
             cur = await self.conn.execute(
-                "SELECT * FROM fake_permissions WHERE guild_id = ?", (guild_id,)
+                "SELECT * FROM fake_permissions "
+                "WHERE guild_id = ?",
+                (guild_id,),
             )
+
         return await cur.fetchall()
 
-    async def has_fake_permission(self, guild_id, role_ids, permission):
+    async def has_fake_permission(
+        self,
+        guild_id,
+        role_ids,
+        permission,
+    ):
         if not role_ids:
             return False
+
         placeholders = ",".join("?" for _ in role_ids)
+
         cur = await self.conn.execute(
-            f"SELECT 1 FROM fake_permissions WHERE guild_id = ? AND permission = ? AND role_id IN ({placeholders})",
-            (guild_id, permission.lower(), *role_ids),
+            f"SELECT 1 FROM fake_permissions "
+            f"WHERE guild_id = ? "
+            f"AND permission = ? "
+            f"AND role_id IN ({placeholders})",
+            (
+                guild_id,
+                permission.lower(),
+                *role_ids,
+            ),
         )
+
         return (await cur.fetchone()) is not None
 
     async def reset_fake_permissions(self, guild_id):
-        await self.conn.execute("DELETE FROM fake_permissions WHERE guild_id = ?", (guild_id,))
-        await self.conn.commit()
-
-    # ---------- welcome / goodbye / boost multi-messages ----------
-    # table is always one of a fixed set of literals we control internally
-    # (welcome_messages / goodbye_messages / boost_messages), never user
-    # input, so building the query with an f-string here is safe.
-
-    async def add_event_message(self, table, guild_id, channel_id, message):
         await self.conn.execute(
-            f"INSERT INTO {table} (guild_id, channel_id, message) VALUES (?, ?, ?)",
-            (guild_id, channel_id, message),
+            "DELETE FROM fake_permissions WHERE guild_id = ?",
+            (guild_id,),
         )
         await self.conn.commit()
-        cur = await self.conn.execute("SELECT last_insert_rowid() AS id")
-        row = await cur.fetchone()
-        return row["id"]
 
-    async def remove_event_message(self, table, message_row_id):
-        await self.conn.execute(f"DELETE FROM {table} WHERE id = ?", (message_row_id,))
+    # ============================================================
+    # WELCOME / GOODBYE / BOOST MESSAGES
+    # ============================================================
+
+    async def add_event_message(
+        self,
+        table,
+        guild_id,
+        channel_id,
+        message,
+    ):
+        allowed_tables = {
+            "welcome_messages",
+            "goodbye_messages",
+            "boost_messages",
+        }
+
+        if table not in allowed_tables:
+            raise ValueError(f"Invalid event message table: {table}")
+
+        await self.conn.execute(
+            f"INSERT INTO {table} "
+            "(guild_id, channel_id, message) "
+            "VALUES (?, ?, ?)",
+            (
+                guild_id,
+                channel_id,
+                message,
+            ),
+        )
         await self.conn.commit()
 
-    async def get_event_message(self, table, message_row_id):
-        cur = await self.conn.execute(f"SELECT * FROM {table} WHERE id = ?", (message_row_id,))
+        cur = await self.conn.execute(
+            "SELECT last_insert_rowid() AS id"
+        )
+        row = await cur.fetchone()
+
+        return row["id"]
+
+    async def remove_event_message(
+        self,
+        table,
+        message_row_id,
+    ):
+        allowed_tables = {
+            "welcome_messages",
+            "goodbye_messages",
+            "boost_messages",
+        }
+
+        if table not in allowed_tables:
+            raise ValueError(f"Invalid event message table: {table}")
+
+        await self.conn.execute(
+            f"DELETE FROM {table} WHERE id = ?",
+            (message_row_id,),
+        )
+        await self.conn.commit()
+
+    async def get_event_message(
+        self,
+        table,
+        message_row_id,
+    ):
+        allowed_tables = {
+            "welcome_messages",
+            "goodbye_messages",
+            "boost_messages",
+        }
+
+        if table not in allowed_tables:
+            raise ValueError(f"Invalid event message table: {table}")
+
+        cur = await self.conn.execute(
+            f"SELECT * FROM {table} WHERE id = ?",
+            (message_row_id,),
+        )
         return await cur.fetchone()
 
-    async def list_event_messages(self, table, guild_id):
-        cur = await self.conn.execute(f"SELECT * FROM {table} WHERE guild_id = ?", (guild_id,))
+    async def list_event_messages(
+        self,
+        table,
+        guild_id,
+    ):
+        allowed_tables = {
+            "welcome_messages",
+            "goodbye_messages",
+            "boost_messages",
+        }
+
+        if table not in allowed_tables:
+            raise ValueError(f"Invalid event message table: {table}")
+
+        cur = await self.conn.execute(
+            f"SELECT * FROM {table} WHERE guild_id = ?",
+            (guild_id,),
+        )
         return await cur.fetchall()
 
-    # ---------- blacklist ----------
+    # ============================================================
+    # BLACKLIST
+    # ============================================================
 
-    async def blacklist_add(self, user_id, reason, added_at):
+    async def blacklist_add(
+        self,
+        user_id,
+        reason,
+        added_at,
+    ):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO blacklist (user_id, reason, added_at) VALUES (?, ?, ?)",
-            (user_id, reason, added_at),
+            "INSERT OR REPLACE INTO blacklist "
+            "(user_id, reason, added_at) "
+            "VALUES (?, ?, ?)",
+            (
+                user_id,
+                reason,
+                added_at,
+            ),
         )
         await self.conn.commit()
 
     async def blacklist_remove(self, user_id):
-        await self.conn.execute("DELETE FROM blacklist WHERE user_id = ?", (user_id,))
+        await self.conn.execute(
+            "DELETE FROM blacklist WHERE user_id = ?",
+            (user_id,),
+        )
         await self.conn.commit()
 
     async def blacklist_check(self, user_id):
-        cur = await self.conn.execute("SELECT * FROM blacklist WHERE user_id = ?", (user_id,))
+        cur = await self.conn.execute(
+            "SELECT * FROM blacklist WHERE user_id = ?",
+            (user_id,),
+        )
         return await cur.fetchone()
 
     async def blacklist_list(self):
-        cur = await self.conn.execute("SELECT * FROM blacklist")
+        cur = await self.conn.execute(
+            "SELECT * FROM blacklist"
+        )
         return await cur.fetchall()
 
-    # ---------- permitted users (lockdown mode) ----------
+    # ============================================================
+    # PERMITTED USERS
+    # ============================================================
 
     async def permit_add(self, user_id, added_at):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO permitted_users (user_id, added_at) VALUES (?, ?)",
-            (user_id, added_at),
+            "INSERT OR REPLACE INTO permitted_users "
+            "(user_id, added_at) VALUES (?, ?)",
+            (
+                user_id,
+                added_at,
+            ),
         )
         await self.conn.commit()
 
     async def permit_remove(self, user_id):
-        await self.conn.execute("DELETE FROM permitted_users WHERE user_id = ?", (user_id,))
+        await self.conn.execute(
+            "DELETE FROM permitted_users WHERE user_id = ?",
+            (user_id,),
+        )
         await self.conn.commit()
 
     async def permit_check(self, user_id):
-        cur = await self.conn.execute("SELECT 1 FROM permitted_users WHERE user_id = ?", (user_id,))
+        cur = await self.conn.execute(
+            "SELECT 1 FROM permitted_users WHERE user_id = ?",
+            (user_id,),
+        )
         return (await cur.fetchone()) is not None
 
     async def permit_list(self):
-        cur = await self.conn.execute("SELECT * FROM permitted_users")
+        cur = await self.conn.execute(
+            "SELECT * FROM permitted_users"
+        )
         return await cur.fetchall()
 
-    # ---------- bot co-owners ----------
-    async def coowner_add(self, user_id: int, added_at: int):
+    # ============================================================
+    # BOT CO-OWNERS
+    # ============================================================
+
+    async def coowner_add(
+        self,
+        user_id: int,
+        added_at: int,
+    ):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO bot_coowners (user_id, added_at) VALUES (?, ?)",
-            (user_id, added_at),
+            "INSERT OR REPLACE INTO bot_coowners "
+            "(user_id, added_at) VALUES (?, ?)",
+            (
+                user_id,
+                added_at,
+            ),
         )
         await self.conn.commit()
 
     async def coowner_remove(self, user_id: int):
         await self.conn.execute(
-            "DELETE FROM bot_coowners WHERE user_id = ?", (user_id,)
+            "DELETE FROM bot_coowners WHERE user_id = ?",
+            (user_id,),
         )
         await self.conn.commit()
 
     async def coowner_check(self, user_id: int) -> bool:
         cur = await self.conn.execute(
-            "SELECT 1 FROM bot_coowners WHERE user_id = ?", (user_id,)
+            "SELECT 1 FROM bot_coowners WHERE user_id = ?",
+            (user_id,),
         )
-        return await cur.fetchone() is not None
+        return (await cur.fetchone()) is not None
 
     async def coowner_list(self):
         cur = await self.conn.execute(
-            "SELECT * FROM bot_coowners ORDER BY added_at ASC"
+            "SELECT * FROM bot_coowners "
+            "ORDER BY added_at ASC"
         )
         return await cur.fetchall()
 
-    # ---------- global filter words ----------
+    # ============================================================
+    # GLOBAL FILTER WORDS
+    # ============================================================
 
     async def add_global_filter_word(self, word):
         await self.conn.execute(
-            "INSERT OR IGNORE INTO global_filter_words (word) VALUES (?)", (word.lower(),)
+            "INSERT OR IGNORE INTO global_filter_words "
+            "(word) VALUES (?)",
+            (word.lower(),),
         )
         await self.conn.commit()
 
     async def remove_global_filter_word(self, word):
         await self.conn.execute(
-            "DELETE FROM global_filter_words WHERE word = ?", (word.lower(),)
+            "DELETE FROM global_filter_words "
+            "WHERE word = ?",
+            (word.lower(),),
         )
         await self.conn.commit()
 
     async def get_global_filter_words(self):
-        cur = await self.conn.execute("SELECT word FROM global_filter_words")
+        cur = await self.conn.execute(
+            "SELECT word FROM global_filter_words"
+        )
         rows = await cur.fetchall()
-        return [r["word"] for r in rows]
 
-    # ---------- mod action stats ----------
+        return [row["word"] for row in rows]
 
-    async def log_mod_action(self, guild_id, moderator_id, action, created_at):
+    # ============================================================
+    # MOD ACTION STATS
+    # ============================================================
+
+    async def log_mod_action(
+        self,
+        guild_id,
+        moderator_id,
+        action,
+        created_at,
+    ):
         await self.conn.execute(
-            "INSERT INTO mod_actions (guild_id, moderator_id, action, created_at) VALUES (?, ?, ?, ?)",
-            (guild_id, moderator_id, action, created_at),
+            "INSERT INTO mod_actions "
+            "(guild_id, moderator_id, action, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                guild_id,
+                moderator_id,
+                action,
+                created_at,
+            ),
         )
         await self.conn.commit()
 
-    async def get_mod_action_counts(self, guild_id, moderator_id):
+    async def get_mod_action_counts(
+        self,
+        guild_id,
+        moderator_id,
+    ):
         cur = await self.conn.execute(
-            "SELECT action, COUNT(*) as count FROM mod_actions WHERE guild_id = ? AND moderator_id = ? GROUP BY action",
-            (guild_id, moderator_id),
+            "SELECT action, COUNT(*) AS count "
+            "FROM mod_actions "
+            "WHERE guild_id = ? "
+            "AND moderator_id = ? "
+            "GROUP BY action",
+            (
+                guild_id,
+                moderator_id,
+            ),
         )
+
         rows = await cur.fetchall()
-        return {r["action"]: r["count"] for r in rows}
 
-    # ---------- scheduled nukes ----------
+        return {
+            row["action"]: row["count"]
+            for row in rows
+        }
 
-    async def add_nuke_schedule(self, guild_id, channel_id, interval_minutes, message, next_run):
+    # ============================================================
+    # SCHEDULED NUKES
+    # ============================================================
+
+    async def add_nuke_schedule(
+        self,
+        guild_id,
+        channel_id,
+        interval_minutes,
+        message,
+        next_run,
+    ):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO nuke_schedule (guild_id, channel_id, interval_minutes, message, next_run) "
+            "INSERT OR REPLACE INTO nuke_schedule "
+            "(guild_id, channel_id, interval_minutes, "
+            "message, next_run) "
             "VALUES (?, ?, ?, ?, ?)",
-            (guild_id, channel_id, interval_minutes, message, next_run),
+            (
+                guild_id,
+                channel_id,
+                interval_minutes,
+                message,
+                next_run,
+            ),
         )
         await self.conn.commit()
 
     async def remove_nuke_schedule(self, channel_id):
-        await self.conn.execute("DELETE FROM nuke_schedule WHERE channel_id = ?", (channel_id,))
+        await self.conn.execute(
+            "DELETE FROM nuke_schedule "
+            "WHERE channel_id = ?",
+            (channel_id,),
+        )
         await self.conn.commit()
 
     async def get_nuke_schedule(self, channel_id):
-        cur = await self.conn.execute("SELECT * FROM nuke_schedule WHERE channel_id = ?", (channel_id,))
+        cur = await self.conn.execute(
+            "SELECT * FROM nuke_schedule "
+            "WHERE channel_id = ?",
+            (channel_id,),
+        )
         return await cur.fetchone()
 
     async def get_due_nuke_schedules(self, now):
-        cur = await self.conn.execute("SELECT * FROM nuke_schedule WHERE next_run <= ?", (now,))
+        cur = await self.conn.execute(
+            "SELECT * FROM nuke_schedule "
+            "WHERE next_run <= ?",
+            (now,),
+        )
         return await cur.fetchall()
 
-    async def update_nuke_schedule_next_run(self, channel_id, next_run):
+    async def update_nuke_schedule_next_run(
+        self,
+        channel_id,
+        next_run,
+    ):
         await self.conn.execute(
-            "UPDATE nuke_schedule SET next_run = ? WHERE channel_id = ?", (next_run, channel_id)
+            "UPDATE nuke_schedule "
+            "SET next_run = ? "
+            "WHERE channel_id = ?",
+            (
+                next_run,
+                channel_id,
+            ),
         )
         await self.conn.commit()
 
-    # ---------- forced nicknames ----------
+    # ============================================================
+    # FORCED NICKNAMES
+    # ============================================================
 
-    async def set_forced_nickname(self, guild_id, user_id, nickname):
+    async def set_forced_nickname(
+        self,
+        guild_id,
+        user_id,
+        nickname,
+    ):
         await self.conn.execute(
-            "INSERT OR REPLACE INTO forced_nicknames (guild_id, user_id, nickname) VALUES (?, ?, ?)",
-            (guild_id, user_id, nickname),
+            "INSERT OR REPLACE INTO forced_nicknames "
+            "(guild_id, user_id, nickname) "
+            "VALUES (?, ?, ?)",
+            (
+                guild_id,
+                user_id,
+                nickname,
+            ),
         )
         await self.conn.commit()
 
-    async def remove_forced_nickname(self, guild_id, user_id):
+    async def remove_forced_nickname(
+        self,
+        guild_id,
+        user_id,
+    ):
         await self.conn.execute(
-            "DELETE FROM forced_nicknames WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+            "DELETE FROM forced_nicknames "
+            "WHERE guild_id = ? AND user_id = ?",
+            (
+                guild_id,
+                user_id,
+            ),
         )
         await self.conn.commit()
 
-    async def get_forced_nickname(self, guild_id, user_id):
+    async def get_forced_nickname(
+        self,
+        guild_id,
+        user_id,
+    ):
         cur = await self.conn.execute(
-            "SELECT * FROM forced_nicknames WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+            "SELECT * FROM forced_nicknames "
+            "WHERE guild_id = ? AND user_id = ?",
+            (
+                guild_id,
+                user_id,
+            ),
         )
         return await cur.fetchone()
 
-    # ---------- jail (timed) ----------
+    # ============================================================
+    # TIMED JAIL
+    # ============================================================
 
     async def get_expired_jails(self, now):
         cur = await self.conn.execute(
-            "SELECT * FROM jailed_members WHERE jail_until IS NOT NULL AND jail_until <= ?", (now,)
+            "SELECT * FROM jailed_members "
+            "WHERE jail_until IS NOT NULL "
+            "AND jail_until <= ?",
+            (now,),
         )
         return await cur.fetchall()
 
+    # ============================================================
+    # SETTINGS SNAPSHOTS
+    # ============================================================
 
-    # ---------- settings snapshots ----------
-    async def create_settings_snapshot(self, guild_id: int, name: str):
-        """Save all persistent, guild-scoped bot configuration.
+    async def create_settings_snapshot(
+        self,
+        guild_id: int,
+        name: str,
+    ):
+        """Save persistent guild-scoped bot configuration.
 
-        Runtime/state tables (warnings, tickets, active giveaways, etc.) are
-        intentionally excluded. The snapshot is a configuration backup, not
-        a copy of server history.
+        Runtime/state tables such as warnings, tickets, and active giveaways
+        are intentionally excluded.
         """
+
         tables = (
             "guild_config",
             "autoresponders",
@@ -1482,66 +2230,131 @@ class Database:
             "vanity_roles",
             "nuke_schedule",
         )
+
         snapshot = {}
+
         for table in tables:
             cur = await self.conn.execute(
-                f"SELECT * FROM {table} WHERE guild_id = ?", (guild_id,)
+                f"SELECT * FROM {table} WHERE guild_id = ?",
+                (guild_id,),
             )
-            rows = await cur.fetchall()
-            snapshot[table] = [dict(row) for row in rows]
 
-        payload = json.dumps(snapshot, ensure_ascii=False)
-        await self.conn.execute(
-            "INSERT INTO settings_snapshots (guild_id, name, snapshot, created_at) "
-            "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(guild_id, name) DO UPDATE SET snapshot=excluded.snapshot, created_at=excluded.created_at",
-            (guild_id, name, payload, int(time.time())),
+            rows = await cur.fetchall()
+
+            snapshot[table] = [
+                dict(row)
+                for row in rows
+            ]
+
+        payload = json.dumps(
+            snapshot,
+            ensure_ascii=False,
         )
+
+        await self.conn.execute(
+            "INSERT INTO settings_snapshots "
+            "(guild_id, name, snapshot, created_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, name) "
+            "DO UPDATE SET "
+            "snapshot = excluded.snapshot, "
+            "created_at = excluded.created_at",
+            (
+                guild_id,
+                name,
+                payload,
+                int(time.time()),
+            ),
+        )
+
         await self.conn.commit()
 
-    async def get_settings_snapshot(self, guild_id: int, name: str):
+    async def get_settings_snapshot(
+        self,
+        guild_id: int,
+        name: str,
+    ):
         cur = await self.conn.execute(
-            "SELECT * FROM settings_snapshots WHERE guild_id = ? AND name = ?",
-            (guild_id, name),
+            "SELECT * FROM settings_snapshots "
+            "WHERE guild_id = ? AND name = ?",
+            (
+                guild_id,
+                name,
+            ),
         )
+
         return await cur.fetchone()
 
-    async def load_settings_snapshot(self, guild_id: int, name: str) -> bool:
-        row = await self.get_settings_snapshot(guild_id, name)
+    async def load_settings_snapshot(
+        self,
+        guild_id: int,
+        name: str,
+    ) -> bool:
+        row = await self.get_settings_snapshot(
+            guild_id,
+            name,
+        )
+
         if row is None:
             return False
 
         snapshot = json.loads(row["snapshot"])
-        # Restore only configuration tables. Existing rows for this guild are
-        # replaced so disabled/removed settings from the snapshot stay disabled.
+
         tables = tuple(snapshot.keys())
+
         await self.conn.execute("BEGIN")
+
         try:
             for table in tables:
-                await self.conn.execute(f"DELETE FROM {table} WHERE guild_id = ?", (guild_id,))
+                await self.conn.execute(
+                    f"DELETE FROM {table} WHERE guild_id = ?",
+                    (guild_id,),
+                )
+
                 rows = snapshot[table]
+
                 if not rows:
                     continue
+
                 columns = list(rows[0].keys())
-                placeholders = ", ".join("?" for _ in columns)
+
+                placeholders = ", ".join(
+                    "?" for _ in columns
+                )
+
                 column_sql = ", ".join(columns)
+
                 for item in rows:
                     await self.conn.execute(
-                        f"INSERT INTO {table} ({column_sql}) VALUES ({placeholders})",
-                        [item.get(col) for col in columns],
+                        f"INSERT INTO {table} "
+                        f"({column_sql}) "
+                        f"VALUES ({placeholders})",
+                        [
+                            item.get(column)
+                            for column in columns
+                        ],
                     )
+
             await self.conn.commit()
+
         except Exception:
             await self.conn.rollback()
             raise
+
         return True
 
-    async def list_settings_snapshots(self, guild_id: int):
+    async def list_settings_snapshots(
+        self,
+        guild_id: int,
+    ):
         cur = await self.conn.execute(
-            "SELECT name, created_at FROM settings_snapshots "
-            "WHERE guild_id = ? ORDER BY name COLLATE NOCASE",
+            "SELECT name, created_at "
+            "FROM settings_snapshots "
+            "WHERE guild_id = ? "
+            "ORDER BY name COLLATE NOCASE",
             (guild_id,),
         )
+
         return await cur.fetchall()
 
 
