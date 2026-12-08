@@ -13,12 +13,13 @@ Optional:
 """
 
 import asyncio
+import inspect
 import logging
 import os
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from database import db
@@ -44,6 +45,9 @@ logging.basicConfig(
 )
 
 log = logging.getLogger("bleedclone")
+
+# Seconds to wait before restarting a background task that crashed.
+LOOP_RESTART_DELAY = 30
 
 
 # ============================================================
@@ -105,10 +109,29 @@ class BleedClone(commands.Bot):
         super().__init__(
             command_prefix=get_prefix,
             intents=intents,
-            help_command=commands.DefaultHelpCommand(),
+            help_command=None,  # replaced by cogs/help.py
         )
 
         self.failed_extensions: list[str] = []
+
+        # Every command needs a server (many use ctx.guild); stops DMs from
+        # crashing commands with AttributeError.
+        self.add_check(self._guild_only_check)
+
+    @staticmethod
+    async def _guild_only_check(ctx: commands.Context) -> bool:
+        if ctx.guild is None and not (ctx.command and ctx.command.name == "help"):
+            raise commands.NoPrivateMessage()
+        return True
+
+    # --------------------------------------------------------
+    # CONTEXT (gives every command a working ctx.send_help)
+    # --------------------------------------------------------
+
+    async def get_context(self, origin, /, *, cls=commands.Context):
+        from cogs.help import HelpContext
+
+        return await super().get_context(origin, cls=HelpContext)
 
     # --------------------------------------------------------
     # OWNER CHECK
@@ -172,6 +195,40 @@ class BleedClone(commands.Bot):
         return None
 
     # --------------------------------------------------------
+    # BACKGROUND LOOP SAFETY
+    # --------------------------------------------------------
+
+    def _harden_background_loops(self):
+        """discord.py's @tasks.loop STOPS FOR GOOD after one unhandled exception
+        (e.g. a database hiccup), silently breaking giveaways, tempbans, jail
+        expiry, etc. until the next restart. Log the error and restart the loop."""
+
+        def restart(loop: tasks.Loop):
+            try:
+                if not loop.is_running():
+                    loop.start()
+            except RuntimeError:
+                pass
+
+        def make_handler(loop: tasks.Loop):
+            async def handler(*args):
+                exc = args[-1]
+                log.error(
+                    "Background task %s crashed: %r — restarting in 30s",
+                    getattr(loop.coro, "__qualname__", "?"),
+                    exc,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+                asyncio.get_running_loop().call_later(LOOP_RESTART_DELAY, restart, loop)
+
+            return handler
+
+        for cog in self.cogs.values():
+            for _, loop in inspect.getmembers(cog, lambda v: isinstance(v, tasks.Loop)):
+                if getattr(loop._error, "__func__", None) is tasks.Loop._error:
+                    loop.error(make_handler(loop))
+
+    # --------------------------------------------------------
     # SETUP
     # --------------------------------------------------------
 
@@ -216,6 +273,10 @@ class BleedClone(commands.Bot):
             "cogs.music",
             "cogs.osint",
             "cogs.core",
+            "cogs.moderation_plus",
+            "cogs.autorole",
+            "cogs.levels",
+            "cogs.help",
         )
 
         self.failed_extensions.clear()
@@ -241,6 +302,8 @@ class BleedClone(commands.Bot):
                     "Failed to load extension %s",
                     extension,
                 )
+
+        self._harden_background_loops()
 
         # ----------------------------------------------------
         # PREFIX COMMAND CHECK
@@ -580,6 +643,27 @@ class BleedClone(commands.Bot):
         # PERMISSIONS
         # ----------------------------------------------------
 
+        if isinstance(error, commands.NoPrivateMessage):
+            await self.safe_ctx_send(
+                ctx,
+                "That command can only be used in a server.",
+            )
+            return
+
+        if isinstance(error, commands.CommandOnCooldown):
+            await self.safe_ctx_send(
+                ctx,
+                f"Slow down — try again in {error.retry_after:.1f}s.",
+            )
+            return
+
+        if isinstance(error, commands.NotOwner):
+            await self.safe_ctx_send(
+                ctx,
+                "Only the bot owner can use that command.",
+            )
+            return
+
         if isinstance(
             error,
             commands.MissingPermissions,
@@ -645,7 +729,7 @@ class BleedClone(commands.Bot):
             await self.safe_ctx_send(
                 ctx,
                 f"Missing argument: `{error.param.name}`. "
-                f"Check `,help {command_name}` for usage.",
+                f"Check `{ctx.clean_prefix}help {command_name}` for usage.",
             )
             return
 
@@ -653,6 +737,21 @@ class BleedClone(commands.Bot):
             await self.safe_ctx_send(
                 ctx,
                 f"Bad argument: {error}",
+            )
+            return
+
+        if isinstance(error, commands.UserInputError):
+            await self.safe_ctx_send(
+                ctx,
+                f"Invalid input: {error}",
+            )
+            return
+
+        # Any other failed check (staff-only commands, custom checks, ...)
+        if isinstance(error, commands.CheckFailure):
+            await self.safe_ctx_send(
+                ctx,
+                "You don't have permission to use this command.",
             )
             return
 

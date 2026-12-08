@@ -23,14 +23,25 @@ YDL_OPTS = {
     "noplaylist": True,
     "quiet": True,
     "default_search": "ytsearch1",
-    "nocheckcertificate": True,
+    "no_warnings": True,
     # Do not hide extraction errors: the caller needs to know when YouTube
     # has returned LOGIN_REQUIRED / 429 instead of silently returning None.
     "ignoreerrors": False,
-    "retries": 0,
-    "fragment_retries": 0,
-    "extractor_retries": 0,
+    "retries": 3,
+    "fragment_retries": 3,
+    "extractor_retries": 2,
+    "socket_timeout": 15,
 }
+
+# Optional: pick which YouTube clients yt-dlp tries, e.g. YT_PLAYER_CLIENTS=tv,web_safari,mweb
+# (default = whatever your yt-dlp version picks). Handy if one client gets blocked.
+_clients = [c.strip() for c in os.getenv("YT_PLAYER_CLIENTS", "").split(",") if c.strip()]
+if _clients:
+    YDL_OPTS["extractor_args"] = {"youtube": {"player_client": _clients}}
+
+# Searching only needs the title + watch URL, so skip format resolution.
+# The (more expensive) stream URL is resolved right before playback.
+SEARCH_OPTS_EXTRA = {"extract_flat": "in_playlist"}
 
 # Optional authenticated YouTube cookies. Never hard-code cookies in the source.
 # On Railway, set YOUTUBE_COOKIES_B64 to a base64-encoded Netscape cookies.txt file.
@@ -60,12 +71,18 @@ EQ_PRESETS = {
 }
 
 
+class YouTubeBlocked(RuntimeError):
+    """YouTube refused us (login wall / bot check / rate limit / no formats).
+    Not fatal: the player falls back to SoundCloud, which needs no cookies."""
+
+
 class Track:
     def __init__(self, title: str, url: str, stream_url: str, requester: discord.Member):
         self.title = title
         self.url = url
         self.stream_url = stream_url
         self.requester = requester
+        self.note: str | None = None  # one-off message to show when this track starts
 
 
 class GuildMusicState:
@@ -78,9 +95,13 @@ class GuildMusicState:
         self.audio_source: discord.PCMVolumeTransformer | None = None
         self.eq_filter = ""  # current ffmpeg audio filter, "" = flat
         self.eq_name = "Flat"
-        self.suppress_next_advance = False  # True while restarting the current track for an EQ change
+        # Bumped whenever we stop playback on purpose (EQ restart, disconnect) so the
+        # old source's "after" callback knows not to advance the queue.
+        self.generation = 0
         self.position = 0.0  # seconds into the current track, as of segment_start_time
         self.segment_start_time = 0.0  # time.time() when the current ffmpeg segment started
+        self.text_channel: discord.abc.Messageable | None = None  # where to report playback errors
+        self.lock = asyncio.Lock()  # serializes _play_next / restarts
 
 
 class EqualizerSelect(discord.ui.Select):
@@ -251,118 +272,187 @@ class Music(commands.Cog):
 
     # ---------- youtube ----------
 
-    async def _search_youtube(self, query: str):
-        """Resolve a YouTube query without hammering YouTube.
+    def _friendly_error(self, exc: Exception) -> RuntimeError:
+        """Turn a yt-dlp failure into a message that's useful in chat, and
+        start a global back-off when YouTube is rate limiting us."""
+        text = str(exc).lower()
+        if "429" in text or "too many requests" in text or "rate limit" in text:
+            self._youtube_backoff_until = time.monotonic() + 60
+            return YouTubeBlocked(
+                "YouTube is rate-limiting the bot right now. Please wait about a minute before trying again."
+            )
+        if "sign in to confirm" in text or "login_required" in text or "not a bot" in text:
+            return YouTubeBlocked(
+                "YouTube is blocking this host and asking for a login (common on cloud hosting)."
+            )
+        if "video unavailable" in text or "private video" in text or "has been removed" in text:
+            return RuntimeError("That video is unavailable.")
+        if "age" in text and "restricted" in text:
+            return RuntimeError("That video is age-restricted and can't be played without cookies.")
+        if "requested format is not available" in text or "no video formats" in text:
+            return YouTubeBlocked(
+                "No playable audio format was found. yt-dlp may be out of date or missing a JS runtime (Deno)."
+            )
+        return RuntimeError(f"YouTube extraction failed: {str(exc)[:250]}")
 
-        The cache avoids repeating the same extraction, while the shared lock
-        and minimum interval serialize requests across all guilds. If YouTube
-        returns a rate-limit response, we back off instead of immediately
-        retrying over and over.
-        """
-        now = time.monotonic()
-        cached = self._youtube_cache.get(query)
-        if cached:
-            cached_at, track = cached
-            if now - cached_at < self._youtube_cache_ttl:
-                self._youtube_cache.move_to_end(query)
-                return Track(track.title, track.url, "", None)
-            self._youtube_cache.pop(query, None)
-
+    async def _extract(self, target: str, extra_opts: dict | None = None):
+        """Single throttled entry point for every yt-dlp call (search *and* stream
+        URL resolution), so all guilds share one rate limit and one back-off."""
+        is_youtube = not (target.startswith("scsearch") or "soundcloud.com" in target)
         async with self._youtube_lock:
             now = time.monotonic()
-            if now < self._youtube_backoff_until:
+            if is_youtube and now < self._youtube_backoff_until:
                 wait = self._youtube_backoff_until - now
-                raise RuntimeError(
+                raise YouTubeBlocked(
                     f"YouTube is temporarily rate-limiting the bot. Try again in about {max(1, int(wait))} seconds."
                 )
 
             delay = self._youtube_min_interval - (now - self._youtube_last_request)
             if delay > 0:
                 await asyncio.sleep(delay)
-
             self._youtube_last_request = time.monotonic()
-            loop = asyncio.get_running_loop()
 
-            def extract():
-                target = query.strip()
-                if not re.match(r"https?://", target, re.I):
-                    target = f"ytsearch1:{target}"
-                with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
+            opts = {**YDL_OPTS, **(extra_opts or {})}
+
+            def run():
+                with yt_dlp.YoutubeDL(opts) as ydl:
                     return ydl.extract_info(target, download=False)
 
+            loop = asyncio.get_running_loop()
             try:
-                info = await loop.run_in_executor(None, extract)
+                return await asyncio.wait_for(loop.run_in_executor(None, run), timeout=60)
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError("YouTube took too long to respond. Try again.") from exc
             except Exception as exc:
-                text = str(exc).lower()
-                if "429" in text or "too many requests" in text or "rate limit" in text:
-                    self._youtube_backoff_until = time.monotonic() + 60
-                    raise RuntimeError(
-                        "YouTube is rate-limiting the bot right now. Please wait about a minute before trying again."
-                    ) from exc
-                if "sign in to confirm" in text or "login_required" in text or "not a bot" in text:
-                    raise RuntimeError(
-                        "YouTube is requiring authentication for this server. Set YOUTUBE_COOKIES_B64 in Railway using your own YouTube cookies, then redeploy."
-                    ) from exc
-                raise RuntimeError(f"YouTube extraction failed: {str(exc)[:250]}") from exc
+                if not is_youtube:
+                    raise RuntimeError(f"SoundCloud lookup failed: {str(exc)[:200]}") from exc
+                raise self._friendly_error(exc) from exc
 
-            if info is None:
-                return None
-            if "entries" in info:
-                info = next((entry for entry in info["entries"] if entry), None)
-            if not info or not info.get("url"):
-                return None
+    async def _search_soundcloud(self, query: str):
+        info = await self._extract(f"scsearch1:{query}", SEARCH_OPTS_EXTRA)
+        if info and "entries" in info:
+            info = next((entry for entry in (info["entries"] or []) if entry), None)
+        return info
 
-            track = Track(
-                title=info.get("title", query),
-                url=info.get("webpage_url", ""),
-                stream_url="",
-                requester=None,
-            )
-            self._youtube_cache[query] = (time.monotonic(), track)
-            self._youtube_cache.move_to_end(query)
-            while len(self._youtube_cache) > self._youtube_cache_max:
-                self._youtube_cache.popitem(last=False)
-            return Track(track.title, track.url, "", None)
+    async def _search_youtube(self, query: str):
+        """Resolve a query/URL to a Track (title + watch URL; no stream URL yet)."""
+        query = query.strip()
+        key = query.lower()
+        cached = self._youtube_cache.get(key)
+        if cached:
+            cached_at, track = cached
+            if time.monotonic() - cached_at < self._youtube_cache_ttl:
+                self._youtube_cache.move_to_end(key)
+                return Track(track.title, track.url, "", None)
+            self._youtube_cache.pop(key, None)
+
+        is_url = bool(re.match(r"https?://", query, re.I))
+        target = query if is_url else f"ytsearch1:{query}"
+        from_soundcloud = False
+        try:
+            info = await self._extract(target, SEARCH_OPTS_EXTRA)
+        except YouTubeBlocked as exc:
+            if is_url:
+                raise
+            # No cookies needed: look the song up on SoundCloud instead.
+            try:
+                info = await self._search_soundcloud(query)
+            except RuntimeError:
+                raise exc
+            from_soundcloud = True
+
+        if info is None:
+            return None
+        if "entries" in info:
+            info = next((entry for entry in (info["entries"] or []) if entry), None)
+        if not info:
+            return None
+
+        url = info.get("webpage_url") or info.get("url") or ""
+        if not url.startswith("http"):
+            vid = info.get("id")
+            if not vid or from_soundcloud:
+                return None
+            url = f"https://www.youtube.com/watch?v={vid}"
+
+        track = Track(title=info.get("title") or query, url=url, stream_url="", requester=None)
+        self._youtube_cache[key] = (time.monotonic(), track)
+        self._youtube_cache.move_to_end(key)
+        while len(self._youtube_cache) > self._youtube_cache_max:
+            self._youtube_cache.popitem(last=False)
+        return Track(track.title, track.url, "", None)
 
     async def _refresh_stream_url(self, track: "Track") -> str:
-        target = track.url or track.title
-        loop = asyncio.get_running_loop()
-
-        def extract():
-            with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
-                return ydl.extract_info(target, download=False)
-
-        info = await loop.run_in_executor(None, extract)
+        """Stream URLs expire, so resolve a fresh one right before playback."""
+        try:
+            info = await self._extract(track.url or f"ytsearch1:{track.title}")
+        except YouTubeBlocked:
+            if "soundcloud.com" in (track.url or ""):
+                raise
+            # YouTube is blocking this host (no cookies set): play the same song
+            # from SoundCloud, which doesn't require a login.
+            info = await self._extract(f"scsearch1:{track.title}")
+            if info and "entries" in info:
+                info = next((entry for entry in (info["entries"] or []) if entry), None)
+            if not info or not info.get("url"):
+                raise RuntimeError("YouTube is blocking this host and I couldn't find the song on SoundCloud either.")
+            track.url = info.get("webpage_url") or track.url
+            track.note = f"ℹ️ YouTube is blocking this host, so **{track.title}** is playing from SoundCloud."
+            return info["url"]
         if info and "entries" in info:
-            info = next((entry for entry in info["entries"] if entry), None)
+            info = next((entry for entry in (info["entries"] or []) if entry), None)
         if not info or not info.get("url"):
             raise RuntimeError("YouTube did not return a playable audio stream.")
         return info["url"]
 
     # ---------- playback ----------
 
+    async def _notify(self, state: GuildMusicState, message: str):
+        if state.text_channel is None:
+            return
+        try:
+            await state.text_channel.send(message)
+        except discord.HTTPException:
+            pass
+
     async def _play_next(self, guild: discord.Guild):
         state = self.get_state(guild.id)
+        async with state.lock:
+            while True:
+                if state.loop_mode == "current" and state.current:
+                    next_track = state.current
+                elif state.queue:
+                    next_track = state.queue.pop(0)
+                    if state.loop_mode == "queue" and state.current:
+                        state.queue.append(state.current)
+                else:
+                    state.current = None
+                    return
 
-        if state.loop_mode == "current" and state.current:
-            next_track = state.current
-        elif state.queue:
-            next_track = state.queue.pop(0)
-            if state.loop_mode == "queue" and state.current:
-                state.queue.append(state.current)
-        else:
-            state.current = None
-            return
-
-        state.current = next_track
-        await self._start_playing(guild, next_track, seek=0.0)
+                state.current = next_track
+                try:
+                    await self._start_playing(guild, next_track, seek=0.0)
+                    return
+                except Exception as exc:
+                    # Don't leave the queue stuck on a track that can't be played:
+                    # report it, drop it, and move on to the next one.
+                    await self._notify(state, f"⚠️ Couldn't play **{next_track.title}** — {exc}")
+                    if state.loop_mode == "current":
+                        state.loop_mode = "off"
+                    state.current = None
+                    if state.voice_client is None or not state.voice_client.is_connected():
+                        return
 
     async def _start_playing(self, guild: discord.Guild, track: "Track", seek: float = 0.0):
         state = self.get_state(guild.id)
-        if state.voice_client is None or not state.voice_client.is_connected():
-            return
+        vc = state.voice_client
+        if vc is None or not vc.is_connected():
+            raise RuntimeError("I'm not connected to a voice channel.")
 
         stream_url = await self._refresh_stream_url(track)
+        if track.note:
+            await self._notify(state, track.note)
+            track.note = None
 
         before_options = FFMPEG_OPTIONS["before_options"]
         if seek > 0:
@@ -379,52 +469,101 @@ class Music(commands.Cog):
         state.audio_source = source
         state.position = seek
         state.segment_start_time = time.time()
+        state.generation += 1
+        generation = state.generation
 
         def after_playing(error):
-            if state.suppress_next_advance:
-                # This "end" was us restarting the track for an EQ change,
-                # not a real end — don't advance the queue.
-                state.suppress_next_advance = False
+            if error:
+                print(f"[music] playback error in guild {guild.id}: {error}")
+            if generation != state.generation:
+                # We stopped this source on purpose (EQ change / disconnect) —
+                # don't advance the queue.
                 return
             fut = asyncio.run_coroutine_threadsafe(self._play_next(guild), self.bot.loop)
-            try:
-                fut.result()
-            except Exception:
-                pass
+            fut.add_done_callback(
+                lambda f: f.exception() and print(f"[music] failed to advance queue: {f.exception()}")
+            )
 
-        state.voice_client.play(source, after=after_playing)
+        if vc.is_playing() or vc.is_paused():
+            state.generation += 1  # the source being replaced must not advance the queue
+            generation = state.generation
+            vc.stop()
+        vc.play(source, after=after_playing)
+
+        # The encoder only exists once playback has started. Raise its bitrate for
+        # better quality, capped to what the voice channel allows.
+        try:
+            channel_max = vc.channel.bitrate or 96000
+            vc.encoder.set_bitrate(min(channel_max, 192000) // 1000)
+        except Exception:
+            pass
 
     async def _restart_current_track(self, guild: discord.Guild):
+        """Restart the current track from where it is now (used for EQ changes)."""
         state = self.get_state(guild.id)
         if state.current is None or state.voice_client is None:
             return
-        elapsed = time.time() - state.segment_start_time
-        resume_at = max(0.0, state.position + elapsed)
-        state.suppress_next_advance = True
-        if state.voice_client.is_playing() or state.voice_client.is_paused():
-            state.voice_client.stop()
-        await self._start_playing(guild, state.current, seek=resume_at)
+        async with state.lock:
+            if state.current is None:
+                return
+            vc = state.voice_client
+            elapsed = 0.0 if vc.is_paused() else time.time() - state.segment_start_time
+            resume_at = max(0.0, state.position + elapsed)
+            try:
+                await self._start_playing(guild, state.current, seek=resume_at)
+            except Exception as exc:
+                await self._notify(state, f"⚠️ Couldn't apply the EQ — {exc}")
+
+    async def _connect(self, ctx: commands.Context) -> discord.VoiceClient:
+        """Join (or move to) the invoker's voice channel, reusing any existing connection."""
+        channel = ctx.author.voice.channel
+        vc = ctx.guild.voice_client
+        if vc is not None and not vc.is_connected():
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                pass
+            vc = None
+        if vc is None:
+            vc = await channel.connect(self_deaf=True)
+        elif vc.channel != channel:
+            await vc.move_to(channel)
+        self.get_state(ctx.guild.id).voice_client = vc
+        return vc
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        """If the bot is disconnected from voice (kicked, channel deleted, ...), drop its state."""
+        if self.bot.user is None or member.id != self.bot.user.id:
+            return
+        if before.channel is not None and after.channel is None:
+            state = self.states.get(member.guild.id)
+            if state:
+                state.generation += 1
+                state.queue.clear()
+                state.current = None
+                state.voice_client = None
+                state.loop_mode = "off"
 
     @commands.hybrid_command(name="play", aliases=["p"], description="Queue a track.")
+    @commands.guild_only()
     @app_commands.describe(query="Song name, YouTube link, or Spotify link")
     async def play(self, ctx: commands.Context, *, query: str):
         if ctx.author.voice is None or ctx.author.voice.channel is None:
             return await ctx.send("You need to be in a voice channel first.")
 
-        state = self.get_state(ctx.guild.id)
-        if state.voice_client is None or not state.voice_client.is_connected():
-            state.voice_client = await ctx.author.voice.channel.connect()
-            try:
-                # Discord's default voice encoder bitrate is fairly low (64kbps) —
-                # bump it up for noticeably better music quality, capped to what
-                # the channel itself allows (boosted servers allow higher).
-                channel_max = ctx.author.voice.channel.bitrate or 96000
-                state.voice_client.encoder.bitrate = min(channel_max, 192000) // 1000
-            except Exception:
-                pass
-
+        # Defer FIRST: connecting to voice and searching can take longer than
+        # the 3 seconds Discord gives a slash command to respond.
         if ctx.interaction:
-            await ctx.interaction.response.defer()
+            await ctx.defer()
+
+        state = self.get_state(ctx.guild.id)
+        state.text_channel = ctx.channel
+
+        try:
+            await self._connect(ctx)
+        except (discord.ClientException, asyncio.TimeoutError, discord.Forbidden) as exc:
+            return await ctx.send(f"❌ Couldn't join your voice channel: {exc or 'timed out'}")
 
         if "open.spotify.com" in query:
             queries = await self._resolve_spotify(query)
@@ -436,45 +575,51 @@ class Music(commands.Cog):
         else:
             queries = [query]
 
+        single = len(queries) == 1
         added = []
         try:
             for q in queries:
                 track = await self._search_youtube(q)
-                if track:
-                    track.requester = ctx.author
-                    state.queue.append(track)
-                    added.append(track)
+                if not track:
+                    continue
+                track.requester = ctx.author
+                state.queue.append(track)
+                added.append(track)
+                if single:
+                    await ctx.send(f"🎵 Queued **{track.title}**")
+                # Start as soon as the first track is ready instead of waiting for
+                # an entire playlist to be searched.
+                if state.current is None:
+                    await self._play_next(ctx.guild)
         except RuntimeError as exc:
-            if added:
-                await ctx.send(f"Queued {len(added)} track(s), but YouTube is temporarily rate-limiting further searches. {exc}")
+            if added and not single:
+                await ctx.send(f"Queued {len(added)} track(s), but I had to stop: {exc}")
             else:
-                await ctx.send(str(exc))
+                await ctx.send(f"❌ {exc}")
             return
-        except Exception:
-            await ctx.send("YouTube search failed. Please try again later.")
-            return
+        except Exception as exc:
+            return await ctx.send(f"❌ Search failed: {str(exc)[:200]}")
 
         if not added:
             return await ctx.send("Couldn't find anything to play for that.")
-
-        if len(added) == 1:
-            await ctx.send(f"🎵 Queued **{added[0].title}**")
-        else:
+        if not single:
             await ctx.send(f"🎵 Queued **{len(added)}** tracks.")
 
-        if not state.voice_client.is_playing() and state.current is None:
-            await self._play_next(ctx.guild)
-
     @commands.hybrid_command(name="skip", aliases=["next", "sk"], description="Skip to the next track.")
+    @commands.guild_only()
     async def skip(self, ctx: commands.Context):
         state = self.get_state(ctx.guild.id)
-        if state.voice_client and state.voice_client.is_playing():
-            state.voice_client.stop()
+        vc = state.voice_client
+        if vc and (vc.is_playing() or vc.is_paused()):
+            if state.loop_mode == "current":
+                state.current = None  # otherwise "loop current" would just replay it
+            vc.stop()
             await ctx.send("⏭️ Skipped.")
         else:
             await ctx.send("Nothing is playing.")
 
     @commands.hybrid_command(name="pause", description="Pause the current track.")
+    @commands.guild_only()
     async def pause(self, ctx: commands.Context):
         state = self.get_state(ctx.guild.id)
         if state.voice_client is None or not state.voice_client.is_playing():
@@ -486,6 +631,7 @@ class Music(commands.Cog):
         await ctx.send("⏸️ Paused.")
 
     @commands.hybrid_command(name="resume", description="Resume the paused track.")
+    @commands.guild_only()
     async def resume(self, ctx: commands.Context):
         state = self.get_state(ctx.guild.id)
         if state.voice_client is None or not state.voice_client.is_paused():
@@ -495,14 +641,17 @@ class Music(commands.Cog):
         await ctx.send("▶️ Resumed.")
 
     @commands.hybrid_command(name="disconnect", aliases=["stop", "dc"], description="Disconnect and stop playing music.")
+    @commands.guild_only()
     async def disconnect(self, ctx: commands.Context):
         state = self.get_state(ctx.guild.id)
+        state.generation += 1  # stopping must not trigger "play next"
         state.queue.clear()
         state.current = None
         state.loop_mode = "off"
-        if state.voice_client:
-            await state.voice_client.disconnect()
-            state.voice_client = None
+        vc = state.voice_client or ctx.guild.voice_client
+        state.voice_client = None
+        if vc:
+            await vc.disconnect(force=True)
         await ctx.send("👋 Disconnected.")
 
     @commands.hybrid_command(name="repeat", aliases=["loop"], description="Change the current loop mode.")

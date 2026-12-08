@@ -170,7 +170,7 @@ class ModerationExtended(commands.Cog):
 
     # ---------- tempban / softban / hardban ----------
 
-    @commands.hybrid_command(name="tempban", description="Ban a member for a set duration, then auto-unban.")
+    @commands.hybrid_command(name="tempban", aliases=["tban"], description="Ban a member for a set duration, then auto-unban.")
     @commands.has_permissions(ban_members=True)
     @commands.bot_has_permissions(ban_members=True)
     @app_commands.describe(member="Member to tempban", duration="e.g. 1d, 12h, 1w", reason="Reason for the ban")
@@ -199,27 +199,133 @@ class ModerationExtended(commands.Cog):
         await ctx.guild.unban(member, reason="Softban auto-unban")
         await ctx.send(f"🔨 Softbanned **{member}** (messages purged, they can rejoin) — {reason}")
 
-    @commands.hybrid_group(name="hardban", invoke_without_command=True, description="Permanently ban a member — can't be lifted with a normal /unban.")
+    @staticmethod
+    def _parse_user_id(raw: str) -> int | None:
+        raw = raw.strip().strip("<@!>").strip()
+        return int(raw) if raw.isdigit() and 15 <= len(raw) <= 20 else None
+
+    async def _do_hardban(self, ctx: commands.Context, raw_user: str, reason: str, delete_history: str = "0s"):
+        """Hardban by raw user ID / mention — works even if the user isn't in the server."""
+        user_id = self._parse_user_id(raw_user)
+        if user_id is None:
+            return await ctx.send("That doesn't look like a valid user ID. Give me the numeric ID (or a mention).")
+
+        if user_id == ctx.author.id:
+            return await ctx.send("❌ You can't hardban yourself.")
+        if self.bot.user and user_id == self.bot.user.id:
+            return await ctx.send("❌ I can't hardban myself.")
+        if user_id == ctx.guild.owner_id:
+            return await ctx.send("❌ I can't hardban the server owner.")
+        if await self.bot.is_owner(discord.Object(id=user_id)):
+            return await ctx.send("❌ I can't hardban a bot owner.")
+
+        try:
+            delete_seconds = int(parse_duration(delete_history).total_seconds()) if delete_history else 0
+        except ValueError as e:
+            return await ctx.send(str(e))
+        delete_seconds = max(0, min(delete_seconds, 604800))  # Discord allows at most 7 days
+
+        # If they're currently in the server, make sure the usual role hierarchy applies.
+        member = ctx.guild.get_member(user_id)
+        if member is not None:
+            ok, error = hierarchy_ok(ctx, member)
+            if not ok:
+                return await ctx.send(error)
+
+        # Resolve a display name when possible (the user may not share a server with the bot).
+        try:
+            user = member or await self.bot.fetch_user(user_id)
+            label = f"**{user}** (`{user_id}`)"
+        except discord.HTTPException:
+            label = f"`{user_id}`"
+
+        try:
+            await ctx.guild.ban(
+                discord.Object(id=user_id),
+                reason=f"{ctx.author}: hardban: {reason}",
+                delete_message_seconds=delete_seconds,
+            )
+        except discord.NotFound:
+            return await ctx.send(f"❌ No Discord user exists with ID `{user_id}`.")
+        except discord.Forbidden:
+            return await ctx.send("❌ I don't have permission to ban that user (check my **Ban Members** permission and role position).")
+        except discord.HTTPException as e:
+            return await ctx.send(f"❌ Discord refused the ban: {e}")
+
+        await db.add_hardban(ctx.guild.id, user_id, reason)
+        await db.log_mod_action(ctx.guild.id, ctx.author.id, "hardban", int(time.time()))
+        await ctx.send(
+            f"⛔ Hardbanned {label} — {reason}\n"
+            "If they're unbanned another way, I'll ban them again. Use `hardban remove <id>` to lift it."
+        )
+
+    @commands.hybrid_group(name="hardban", aliases=["hban"], invoke_without_command=True, description="Permanently ban a user by ID — can't be lifted with a normal /unban.")
     @commands.has_permissions(administrator=True)
     @commands.bot_has_permissions(ban_members=True)
-    @app_commands.describe(member="Member to hardban", reason="Reason for the hardban")
-    async def hardban(self, ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"):
-        ok, error = hierarchy_ok(ctx, member)
-        if not ok:
-            return await ctx.send(error)
-        await ctx.guild.ban(member, reason=f"{ctx.author}: hardban: {reason}")
-        await db.add_hardban(ctx.guild.id, member.id, reason)
-        await ctx.send(f"⛔ Hardbanned **{member}** — {reason}\nThis requires `,hardban remove` before it can be undone.")
+    @commands.guild_only()
+    async def hardban(self, ctx: commands.Context, user_id: str, *, reason: str = "No reason provided"):
+        """,hardban <user id or @mention> [reason] — the user doesn't need to be in the server."""
+        await self._do_hardban(ctx, user_id, reason)
 
-    @hardban.command(name="remove")
+    @hardban.command(name="add", description="Hardban a user by ID (works even if they're not in the server).")
     @commands.has_permissions(administrator=True)
+    @commands.bot_has_permissions(ban_members=True)
+    @app_commands.describe(
+        user_id="The user's ID (they don't need to be in the server)",
+        reason="Reason for the hardban",
+    )
+    async def hardban_add(self, ctx: commands.Context, user_id: str, *, reason: str = "No reason provided"):
+        await self._do_hardban(ctx, user_id, reason)
+
+    @hardban.command(name="remove", description="Lift a hardban (and unban the user).")
+    @commands.has_permissions(administrator=True)
+    @commands.bot_has_permissions(ban_members=True)
     @app_commands.describe(user_id="ID of the hardbanned user")
     async def hardban_remove(self, ctx: commands.Context, user_id: str):
-        user_id = user_id.strip("<@!>")
-        if not user_id.isdigit():
+        uid = self._parse_user_id(user_id)
+        if uid is None:
             return await ctx.send("That doesn't look like a valid user ID.")
-        await db.remove_hardban(ctx.guild.id, int(user_id))
-        await ctx.send(f"Hardban lifted for `{user_id}`. You can now use `,unban` on them.")
+        if not await db.is_hardbanned(ctx.guild.id, uid):
+            return await ctx.send(f"`{uid}` isn't hardbanned.")
+        await db.remove_hardban(ctx.guild.id, uid)
+        try:
+            await ctx.guild.unban(discord.Object(id=uid), reason=f"{ctx.author}: hardban removed")
+            await ctx.send(f"✅ Hardban lifted and `{uid}` unbanned.")
+        except discord.NotFound:
+            await ctx.send(f"✅ Hardban lifted for `{uid}` (they weren't banned on Discord anymore).")
+        except discord.HTTPException:
+            await ctx.send(f"Hardban lifted for `{uid}`, but I couldn't unban them — use `,unban {uid}`.")
+
+    @hardban.command(name="list", description="Show everyone hardbanned in this server.")
+    @commands.has_permissions(ban_members=True)
+    async def hardban_list(self, ctx: commands.Context):
+        rows = await db.get_hardbans(ctx.guild.id)
+        if not rows:
+            return await ctx.send("No one is hardbanned here.")
+        lines = [f"`{r['user_id']}` (<@{r['user_id']}>) — {r['reason'] or 'No reason provided'}" for r in rows]
+        await ctx.send(embed=discord.Embed(
+            title=f"Hardbans ({len(rows)})",
+            description="\n".join(lines)[:4000],
+            color=discord.Color.red(),
+        ))
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        """Hardbans stick: if a hardbanned user gets back in, ban them again."""
+        if await db.is_hardbanned(member.guild.id, member.id):
+            try:
+                await member.ban(reason="Hardban enforced (user rejoined)", delete_message_seconds=0)
+            except discord.HTTPException:
+                pass
+
+    @commands.Cog.listener()
+    async def on_member_unban(self, guild: discord.Guild, user: discord.User):
+        """Hardbans stick: if someone lifts the ban in Discord's UI, restore it."""
+        if await db.is_hardbanned(guild.id, user.id):
+            try:
+                await guild.ban(user, reason="Hardban enforced (unbanned without `hardban remove`)", delete_message_seconds=0)
+            except discord.HTTPException:
+                pass
 
     # ---------- jail ----------
 

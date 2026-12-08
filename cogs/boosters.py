@@ -273,7 +273,10 @@ class Vanity(commands.Cog):
                 channel = after.guild.get_channel(row["vanity_award_channel_id"])
                 if channel:
                     text = (row["vanity_message"] or "{user} added our vanity to their status!").replace("{user}", after.mention)
-                    await channel.send(text)
+                    try:
+                        await channel.send(text)
+                    except discord.HTTPException:
+                        pass
         elif not has_phrase and already_has:
             try:
                 await after.remove_roles(*roles, reason="Vanity phrase removed")

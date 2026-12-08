@@ -144,10 +144,13 @@ class AntiRaid(commands.Cog):
             if config["log_channel_id"]:
                 channel = guild.get_channel(config["log_channel_id"])
                 if channel:
-                    await channel.send(
-                        f"🚨 **Raid detected** — {len(joins)} joins in {window}s. Raid mode auto-enabled. "
-                        f"Use `,antiraid raid off` once it's safe."
-                    )
+                    try:
+                        await channel.send(
+                            f"🚨 **Raid detected** — {len(joins)} joins in {window}s. Raid mode auto-enabled. "
+                            f"Use `,antiraid raid off` once it's safe."
+                        )
+                    except discord.HTTPException:
+                        pass
 
 
 async def setup(bot: commands.Bot):

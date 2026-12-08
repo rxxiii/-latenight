@@ -301,12 +301,15 @@ class Giveaways(commands.Cog):
             description=f"**Prize:** {giveaway['prize']}\n**Winner(s):** {result_text}",
             color=discord.Color.dark_grey(),
         )
-        if message:
-            await message.edit(embed=embed, view=None)
-        if winners:
-            await channel.send(f"Congratulations {result_text}! You won **{giveaway['prize']}**!")
-        else:
-            await channel.send(f"No one entered the giveaway for **{giveaway['prize']}**.")
+        try:
+            if message:
+                await message.edit(embed=embed, view=None)
+            if winners:
+                await channel.send(f"Congratulations {result_text}! You won **{giveaway['prize']}**!")
+            else:
+                await channel.send(f"No one entered the giveaway for **{giveaway['prize']}**.")
+        except discord.HTTPException:
+            pass  # message/channel deleted or locked — the giveaway is still marked ended
 
 
 async def setup(bot: commands.Bot):

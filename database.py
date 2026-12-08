@@ -197,6 +197,70 @@ CREATE TABLE IF NOT EXISTS filter_config (
     spam INTEGER DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS guild_filter_words (
+    guild_id INTEGER NOT NULL,
+    word TEXT NOT NULL,
+    PRIMARY KEY (guild_id, word)
+);
+
+CREATE TABLE IF NOT EXISTS filter_exempt (
+    guild_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,          -- 'channel' or 'role'
+    target_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, kind, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS autoroles (
+    guild_id INTEGER NOT NULL,
+    role_id INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'human',   -- 'human' or 'bot'
+    duration INTEGER,                     -- seconds; NULL = permanent
+    PRIMARY KEY (guild_id, role_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS temp_roles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    role_id INTEGER NOT NULL,
+    remove_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS level_config (
+    guild_id INTEGER PRIMARY KEY,
+    enabled INTEGER DEFAULT 0,
+    xp_min INTEGER DEFAULT 15,
+    xp_max INTEGER DEFAULT 25,
+    cooldown INTEGER DEFAULT 60,
+    voice_enabled INTEGER DEFAULT 1,
+    voice_xp INTEGER DEFAULT 10,
+    announce_channel_id INTEGER,
+    message TEXT DEFAULT '{user} reached **level {level}**!'
+);
+
+CREATE TABLE IF NOT EXISTS level_xp (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,                   -- 'text' or 'voice'
+    xp INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, user_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS level_roles (
+    guild_id INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    role_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, level)
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+    guild_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    content TEXT NOT NULL,
+    author_id INTEGER,
+    PRIMARY KEY (guild_id, name)
+);
+
 CREATE TABLE IF NOT EXISTS staff_roles (
     guild_id INTEGER,
     role_id INTEGER,
@@ -422,6 +486,21 @@ class Database:
             ("guild_config", "reaction_mute_role_id", "INTEGER"),
 
             ("jailed_members", "jail_until", "INTEGER"),
+
+            # Spam / word filter customization (defaults keep the old behavior).
+            ("filter_config", "flood_messages", "INTEGER DEFAULT 5"),
+            ("filter_config", "flood_seconds", "INTEGER DEFAULT 5"),
+            ("filter_config", "duplicate_count", "INTEGER DEFAULT 3"),
+            ("filter_config", "duplicate_seconds", "INTEGER DEFAULT 20"),
+            ("filter_config", "mention_limit", "INTEGER DEFAULT 5"),
+            ("filter_config", "caps_percent", "INTEGER DEFAULT 0"),
+            ("filter_config", "emoji_limit", "INTEGER DEFAULT 0"),
+            ("filter_config", "spam_action", "TEXT DEFAULT 'warn'"),
+            ("filter_config", "word_action", "TEXT DEFAULT 'timeout'"),
+            ("filter_config", "timeout_minutes", "INTEGER DEFAULT 5"),
+            ("filter_config", "match_mode", "TEXT DEFAULT 'aggressive'"),
+            ("filter_config", "use_global_words", "INTEGER DEFAULT 1"),
+            ("filter_config", "invite_action", "TEXT DEFAULT 'timeout'"),
         ]
 
         for table, column, coltype in migrations:
@@ -1229,6 +1308,231 @@ class Database:
 
         return [row["word"] for row in rows]
 
+    # ---------- per-server blocked words ----------
+
+    async def add_guild_filter_word(self, guild_id, word):
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO guild_filter_words (guild_id, word) "
+            "VALUES (?, ?)",
+            (guild_id, word.lower()),
+        )
+        await self.conn.commit()
+
+    async def remove_guild_filter_word(self, guild_id, word):
+        cur = await self.conn.execute(
+            "DELETE FROM guild_filter_words "
+            "WHERE guild_id = ? AND word = ?",
+            (guild_id, word.lower()),
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def get_guild_filter_words(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT word FROM guild_filter_words WHERE guild_id = ?",
+            (guild_id,),
+        )
+        return [row["word"] for row in await cur.fetchall()]
+
+    # ---------- filter exemptions (channels / roles) ----------
+
+    async def toggle_filter_exempt(self, guild_id, kind, target_id):
+        """Add the exemption if missing, remove it if present. Returns True if now exempt."""
+        cur = await self.conn.execute(
+            "DELETE FROM filter_exempt "
+            "WHERE guild_id = ? AND kind = ? AND target_id = ?",
+            (guild_id, kind, target_id),
+        )
+        if cur.rowcount:
+            await self.conn.commit()
+            return False
+        await self.conn.execute(
+            "INSERT INTO filter_exempt (guild_id, kind, target_id) VALUES (?, ?, ?)",
+            (guild_id, kind, target_id),
+        )
+        await self.conn.commit()
+        return True
+
+    async def get_filter_exempt(self, guild_id):
+        """Returns (channel_ids, role_ids) as sets."""
+        cur = await self.conn.execute(
+            "SELECT kind, target_id FROM filter_exempt WHERE guild_id = ?",
+            (guild_id,),
+        )
+        rows = await cur.fetchall()
+        return (
+            {r["target_id"] for r in rows if r["kind"] == "channel"},
+            {r["target_id"] for r in rows if r["kind"] == "role"},
+        )
+
+    # ============================================================
+    # AUTOROLE
+    # ============================================================
+
+    async def add_autorole(self, guild_id, role_id, kind="human", duration=None):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO autoroles (guild_id, role_id, kind, duration) VALUES (?, ?, ?, ?)",
+            (guild_id, role_id, kind, duration),
+        )
+        await self.conn.commit()
+
+    async def remove_autorole(self, guild_id, role_id):
+        cur = await self.conn.execute(
+            "DELETE FROM autoroles WHERE guild_id = ? AND role_id = ?", (guild_id, role_id)
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def get_autoroles(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT role_id, kind, duration FROM autoroles WHERE guild_id = ?", (guild_id,)
+        )
+        return await cur.fetchall()
+
+    async def clear_autoroles(self, guild_id):
+        await self.conn.execute("DELETE FROM autoroles WHERE guild_id = ?", (guild_id,))
+        await self.conn.commit()
+
+    async def add_temp_role(self, guild_id, user_id, role_id, remove_at):
+        await self.conn.execute(
+            "INSERT INTO temp_roles (guild_id, user_id, role_id, remove_at) VALUES (?, ?, ?, ?)",
+            (guild_id, user_id, role_id, remove_at),
+        )
+        await self.conn.commit()
+
+    async def get_due_temp_roles(self, now):
+        cur = await self.conn.execute("SELECT * FROM temp_roles WHERE remove_at <= ?", (now,))
+        return await cur.fetchall()
+
+    async def delete_temp_role(self, row_id):
+        await self.conn.execute("DELETE FROM temp_roles WHERE id = ?", (row_id,))
+        await self.conn.commit()
+
+    # ============================================================
+    # LEVELS
+    # ============================================================
+
+    async def get_level_config(self, guild_id):
+        await self.conn.execute("INSERT OR IGNORE INTO level_config (guild_id) VALUES (?)", (guild_id,))
+        cur = await self.conn.execute("SELECT * FROM level_config WHERE guild_id = ?", (guild_id,))
+        return await cur.fetchone()
+
+    async def set_level_config(self, guild_id, **fields):
+        await self.get_level_config(guild_id)
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        await self.conn.execute(
+            f"UPDATE level_config SET {cols} WHERE guild_id = ?", [*fields.values(), guild_id]
+        )
+        await self.conn.commit()
+
+    async def add_xp(self, guild_id, user_id, kind, amount):
+        """Add (or subtract) XP, never going below 0. Returns (old_xp, new_xp)."""
+        old = await self.get_xp(guild_id, user_id, kind)
+        new = max(0, old + amount)
+        await self.set_xp(guild_id, user_id, kind, new)
+        return old, new
+
+    async def set_xp(self, guild_id, user_id, kind, xp):
+        await self.conn.execute(
+            "INSERT INTO level_xp (guild_id, user_id, kind, xp) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id, kind) DO UPDATE SET xp = excluded.xp",
+            (guild_id, user_id, kind, max(0, int(xp))),
+        )
+        await self.conn.commit()
+
+    async def get_xp(self, guild_id, user_id, kind):
+        cur = await self.conn.execute(
+            "SELECT xp FROM level_xp WHERE guild_id = ? AND user_id = ? AND kind = ?",
+            (guild_id, user_id, kind),
+        )
+        row = await cur.fetchone()
+        return row["xp"] if row else 0
+
+    async def get_xp_rank(self, guild_id, user_id, kind):
+        """1-based position of a user on the leaderboard, or None if they have no XP."""
+        xp = await self.get_xp(guild_id, user_id, kind)
+        if xp <= 0:
+            return None
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS n FROM level_xp WHERE guild_id = ? AND kind = ? AND xp > ?",
+            (guild_id, kind, xp),
+        )
+        return (await cur.fetchone())["n"] + 1
+
+    async def get_xp_leaderboard(self, guild_id, kind, limit=50):
+        cur = await self.conn.execute(
+            "SELECT user_id, xp FROM level_xp WHERE guild_id = ? AND kind = ? AND xp > 0 "
+            "ORDER BY xp DESC LIMIT ?",
+            (guild_id, kind, limit),
+        )
+        return await cur.fetchall()
+
+    async def delete_xp_user(self, guild_id, user_id):
+        await self.conn.execute(
+            "DELETE FROM level_xp WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        await self.conn.commit()
+
+    async def reset_all_xp(self, guild_id):
+        await self.conn.execute("DELETE FROM level_xp WHERE guild_id = ?", (guild_id,))
+        await self.conn.commit()
+
+    async def get_xp_user_ids(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT DISTINCT user_id FROM level_xp WHERE guild_id = ?", (guild_id,)
+        )
+        return [r["user_id"] for r in await cur.fetchall()]
+
+    async def set_level_role(self, guild_id, level, role_id):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO level_roles (guild_id, level, role_id) VALUES (?, ?, ?)",
+            (guild_id, level, role_id),
+        )
+        await self.conn.commit()
+
+    async def remove_level_role(self, guild_id, level):
+        cur = await self.conn.execute(
+            "DELETE FROM level_roles WHERE guild_id = ? AND level = ?", (guild_id, level)
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def get_level_roles(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT level, role_id FROM level_roles WHERE guild_id = ? ORDER BY level", (guild_id,)
+        )
+        return await cur.fetchall()
+
+    # ============================================================
+    # TAGS
+    # ============================================================
+
+    async def set_tag(self, guild_id, name, content, author_id):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO tags (guild_id, name, content, author_id) VALUES (?, ?, ?, ?)",
+            (guild_id, name.lower(), content, author_id),
+        )
+        await self.conn.commit()
+
+    async def get_tag(self, guild_id, name):
+        cur = await self.conn.execute(
+            "SELECT * FROM tags WHERE guild_id = ? AND name = ?", (guild_id, name.lower())
+        )
+        return await cur.fetchone()
+
+    async def delete_tag(self, guild_id, name):
+        cur = await self.conn.execute(
+            "DELETE FROM tags WHERE guild_id = ? AND name = ?", (guild_id, name.lower())
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def list_tags(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT name FROM tags WHERE guild_id = ? ORDER BY name", (guild_id,)
+        )
+        return [r["name"] for r in await cur.fetchall()]
+
     # ============================================================
     # STAFF ROLES
     # ============================================================
@@ -1327,6 +1631,19 @@ class Database:
             (guild_id, user_id),
         )
         await self.conn.commit()
+
+    async def get_hardbans(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT user_id, reason FROM hardbans "
+            "WHERE guild_id = ?",
+            (guild_id,),
+        )
+        return await cur.fetchall()
+
+    async def clear_hardbans(self, guild_id):
+        cur = await self.conn.execute("DELETE FROM hardbans WHERE guild_id = ?", (guild_id,))
+        await self.conn.commit()
+        return cur.rowcount
 
     async def is_hardbanned(self, guild_id, user_id):
         cur = await self.conn.execute(
@@ -2218,6 +2535,12 @@ class Database:
             "antinuke_config",
             "antiraid_config",
             "filter_config",
+            "guild_filter_words",
+            "filter_exempt",
+            "autoroles",
+            "level_config",
+            "level_roles",
+            "tags",
             "staff_roles",
             "command_aliases",
             "starboard_ignored",

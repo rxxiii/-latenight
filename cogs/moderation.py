@@ -243,7 +243,7 @@ class Moderation(commands.Cog):
         except discord.Forbidden:
             pass
 
-    @commands.hybrid_command(name="warnings", description="List a member's warnings.")
+    @commands.hybrid_command(name="warnings", aliases=["history"], description="List a member's warnings.")
     @app_commands.describe(member="Member to check")
     async def warnings(self, ctx: commands.Context, member: discord.Member = None):
         member = member or ctx.author

@@ -152,37 +152,38 @@ class Welcome(commands.Cog):
         lines = [f"`#{r['id']}` → <#{r['channel_id']}>: {r['message'][:80]}" for r in rows]
         await ctx.send("\n".join(lines)[:2000])
 
+    @staticmethod
+    async def _safe_send(channel, text: str):
+        """One broken channel (deleted, no permission, not a text channel) must not
+        stop the other welcome/goodbye/boost messages from being sent."""
+        if channel is None or not hasattr(channel, "send"):
+            return
+        try:
+            await channel.send(text)
+        except discord.HTTPException:
+            pass
+
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
         row = await db.get_guild_config(member.guild.id)
         if row["welcome_channel_id"] and row["welcome_message"]:
-            channel = member.guild.get_channel(row["welcome_channel_id"])
-            if channel:
-                await channel.send(render(row["welcome_message"], member))
+            await self._safe_send(member.guild.get_channel(row["welcome_channel_id"]), render(row["welcome_message"], member))
         for msg_row in await db.list_event_messages("welcome_messages", member.guild.id):
-            channel = member.guild.get_channel(msg_row["channel_id"])
-            if channel:
-                await channel.send(render(msg_row["message"], member))
+            await self._safe_send(member.guild.get_channel(msg_row["channel_id"]), render(msg_row["message"], member))
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
         row = await db.get_guild_config(member.guild.id)
         if row["goodbye_channel_id"] and row["goodbye_message"]:
-            channel = member.guild.get_channel(row["goodbye_channel_id"])
-            if channel:
-                await channel.send(render(row["goodbye_message"], member))
+            await self._safe_send(member.guild.get_channel(row["goodbye_channel_id"]), render(row["goodbye_message"], member))
         for msg_row in await db.list_event_messages("goodbye_messages", member.guild.id):
-            channel = member.guild.get_channel(msg_row["channel_id"])
-            if channel:
-                await channel.send(render(msg_row["message"], member))
+            await self._safe_send(member.guild.get_channel(msg_row["channel_id"]), render(msg_row["message"], member))
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
         if before.premium_since is None and after.premium_since is not None:
             for msg_row in await db.list_event_messages("boost_messages", after.guild.id):
-                channel = after.guild.get_channel(msg_row["channel_id"])
-                if channel:
-                    await channel.send(render(msg_row["message"], after))
+                await self._safe_send(after.guild.get_channel(msg_row["channel_id"]), render(msg_row["message"], after))
 
     # ---------- auto responders ----------
 
