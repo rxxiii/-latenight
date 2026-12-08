@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 import base64
 import os
 import re
@@ -443,11 +444,24 @@ class Music(commands.Cog):
                     if state.voice_client is None or not state.voice_client.is_connected():
                         return
 
+    async def _verify_playback(self, guild: discord.Guild, generation: int):
+        """If audio never starts (ffmpeg crash, dead stream), say so instead of staying silent."""
+        await asyncio.sleep(6)
+        state = self.get_state(guild.id)
+        vc = state.voice_client
+        if generation != state.generation or state.current is None or vc is None:
+            return
+        if not (vc.is_playing() or vc.is_paused()):
+            await self._notify(state, f"⚠️ **{state.current.title}** didn't start playing (the audio stream failed). Skipping.")
+
     async def _start_playing(self, guild: discord.Guild, track: "Track", seek: float = 0.0):
         state = self.get_state(guild.id)
         vc = state.voice_client
         if vc is None or not vc.is_connected():
             raise RuntimeError("I'm not connected to a voice channel.")
+
+        if shutil.which("ffmpeg") is None:
+            raise RuntimeError("ffmpeg isn't installed on the host, so I can't play audio.")
 
         stream_url = await self._refresh_stream_url(track)
         if track.note:
@@ -489,6 +503,9 @@ class Music(commands.Cog):
             generation = state.generation
             vc.stop()
         vc.play(source, after=after_playing)
+        if seek <= 0:
+            await self._notify(state, f"▶️ Now playing **{track.title}**")
+        asyncio.create_task(self._verify_playback(guild, generation))
 
         # The encoder only exists once playback has started. Raise its bitrate for
         # better quality, capped to what the voice channel allows.
@@ -589,7 +606,12 @@ class Music(commands.Cog):
                     await ctx.send(f"🎵 Queued **{track.title}**")
                 # Start as soon as the first track is ready instead of waiting for
                 # an entire playlist to be searched.
-                if state.current is None:
+                vc = state.voice_client
+                playing = bool(vc and (vc.is_playing() or vc.is_paused()))
+                if not playing:
+                    # Nothing is actually playing, so any leftover "current" track is
+                    # stale (failed/finished) and would keep the queue stuck forever.
+                    state.current = None
                     await self._play_next(ctx.guild)
         except RuntimeError as exc:
             if added and not single:
