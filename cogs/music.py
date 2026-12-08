@@ -23,7 +23,7 @@ import logging
 _log = logging.getLogger("bleedclone")
 
 YDL_OPTS = {
-    "format": "bestaudio/best",
+    "format": "bestaudio[acodec=opus]/bestaudio/best",
     "noplaylist": True,
     "quiet": True,
     "default_search": "ytsearch1",
@@ -538,7 +538,7 @@ class Music(commands.Cog):
             hdrs = "".join(f"{k}: {v}\r\n" for k, v in track.http_headers.items() if "\n" not in str(v))
             before_options = f'-headers "{hdrs}" ' + before_options
 
-        options = "-vn -b:a 192k"
+        options = "-vn"
         if state.eq_filter:
             options += f' -af "{state.eq_filter}"'
 
@@ -575,17 +575,26 @@ class Music(commands.Cog):
             state.generation += 1  # the source being replaced must not advance the queue
             generation = state.generation
             vc.stop()
-        vc.play(source, after=after_playing)
+        # Best Opus settings Discord allows: use the voice channel's full bitrate (the server
+        # boost level sets the cap), tune the encoder for music, and keep packet-loss
+        # compensation low (discord.py's default of 15% wastes bits on error protection).
+        try:
+            kbps = max(64, min(int((vc.channel.bitrate or 96000) // 1000), 510))
+        except Exception:
+            kbps = 96
+        vc.play(
+            source,
+            after=after_playing,
+            application="audio",
+            bitrate=kbps,
+            fec=True,
+            expected_packet_loss=0.02,
+            bandwidth="full",
+            signal_type="music",
+        )
         if seek <= 0:
             await self._notify(state, f"▶️ Now playing **{track.title}**")
 
-        # The encoder only exists once playback has started. Raise its bitrate for
-        # better quality, capped to what the voice channel allows.
-        try:
-            channel_max = vc.channel.bitrate or 96000
-            vc.encoder.set_bitrate(min(channel_max, 192000) // 1000)
-        except Exception:
-            pass
 
     async def _restart_current_track(self, guild: discord.Guild):
         """Restart the current track from where it is now (used for EQ changes)."""
