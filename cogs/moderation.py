@@ -321,8 +321,8 @@ class Moderation(commands.Cog):
     @commands.hybrid_command(name="purge", description="Bulk delete messages in this channel.")
     @fake_or_real_permission("manage_messages")
     @commands.bot_has_permissions(manage_messages=True)
-    @app_commands.describe(amount="Number of messages to delete (max 100)")
-    async def purge(self, ctx: commands.Context, amount: commands.Range[int, 1, 100]):
+    @app_commands.describe(amount="Number of messages to delete (max 800)")
+    async def purge(self, ctx: commands.Context, amount: commands.Range[int, 1, 800]):
         if ctx.interaction:
             await ctx.interaction.response.defer(ephemeral=True)
             deleted = await ctx.channel.purge(limit=amount)

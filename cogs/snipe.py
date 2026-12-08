@@ -25,6 +25,8 @@ class Snipe(commands.Cog):
         self.deleted_messages: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_SNIPES_PER_CHANNEL))
         # channel_id -> deque of removed reaction snapshots, newest first
         self.removed_reactions: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_SNIPES_PER_CHANNEL))
+        # channel_id -> deque of edited message snapshots (text before the edit), newest first
+        self.edited_messages: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_SNIPES_PER_CHANNEL))
 
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message):
@@ -87,6 +89,36 @@ class Snipe(commands.Cog):
                         break
                 if total <= MAX_TOTAL_CACHED_ATTACHMENT_BYTES // 2:
                     break
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        if after.guild is None or before.content == after.content:
+            return
+        self.edited_messages[after.channel.id].appendleft({
+            "author": before.author,
+            "before": before.content,
+            "after": after.content,
+            "url": after.jump_url,
+            "edited_at": time.time(),
+        })
+
+    @commands.command(name="es", aliases=["editsnipe"], description="Show the original text of the most recently edited message in this channel.")
+    @app_commands.describe(index="How far back to look (1 = most recent, default 1)")
+    async def edit_snipe(self, ctx: commands.Context, index: commands.Range[int, 1, MAX_SNIPES_PER_CHANNEL] = 1):
+        history = self.edited_messages.get(ctx.channel.id)
+        if not history or index > len(history):
+            return await ctx.send("Nothing to edit-snipe here.")
+        entry = history[index - 1]
+        embed = discord.Embed(
+            description=(entry["before"] or "*(no text)*")[:4000],
+            color=discord.Color.blurple(),
+            timestamp=discord.utils.utcnow().fromtimestamp(entry["edited_at"]),
+        )
+        embed.set_author(name=str(entry["author"]), icon_url=entry["author"].display_avatar.url)
+        embed.add_field(name="Edited to", value=(entry["after"] or "*(no text)*")[:1024], inline=False)
+        embed.add_field(name="Message", value=f"[jump]({entry['url']})", inline=False)
+        embed.set_footer(text=f"{index}/{len(history)} edited messages")
+        await ctx.send(embed=embed)
 
     @commands.Cog.listener()
     async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
@@ -186,6 +218,7 @@ class Snipe(commands.Cog):
     async def clear_snipes(self, ctx: commands.Context):
         self.deleted_messages.pop(ctx.channel.id, None)
         self.removed_reactions.pop(ctx.channel.id, None)
+        self.edited_messages.pop(ctx.channel.id, None)
         await ctx.send("🧹 Snipe history cleared for this channel.")
 
     @commands.hybrid_command(name="bc", description="Bulk delete recent bot messages and command messages in this channel.")
