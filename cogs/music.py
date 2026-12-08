@@ -193,6 +193,24 @@ class Music(commands.Cog):
                          f"PyNaCl={_v('PyNaCl')} yt-dlp={_v('yt-dlp')}")
         except Exception:
             pass
+        # Diagnostics for the voice-encryption (DAVE) handshake: surface only the
+        # voice-related DEBUG lines from discord.py, not the whole gateway firehose.
+        class _VoiceOnly(logging.Filter):
+            def filter(self, record):
+                if record.levelno > logging.DEBUG:
+                    return True
+                msg = record.getMessage()
+                if any(k in msg for k in ("DAVE", "MLS", "oice", "transition", "epoch")):
+                    record.msg = f"[voicedbg] {msg[:300]}"
+                    record.args = ()
+                    return True
+                return False
+        _gl = logging.getLogger("discord.gateway")
+        if not any(isinstance(f, _VoiceOnly) for f in _gl.filters):
+            _gl.addFilter(_VoiceOnly())
+        _gl.setLevel(logging.DEBUG)
+        for _name in ("discord.voice_state", "discord.voice_client"):
+            logging.getLogger(_name).setLevel(logging.DEBUG)
         self.session = aiohttp.ClientSession()
 
     async def cog_unload(self):
@@ -636,6 +654,9 @@ class Music(commands.Cog):
         info = (
             f"dave_version={getattr(conn, 'dave_protocol_version', '?')}, "
             f"can_encrypt={getattr(conn, 'can_encrypt', '?')}, "
+            f"session={getattr(getattr(conn, 'dave_session', None), 'status', None)}, "
+            f"epoch={getattr(getattr(conn, 'dave_session', None), 'epoch', None)}, "
+            f"users={len(getattr(getattr(conn, 'dave_session', None), 'get_user_ids', lambda: [])())}, "
             f"mode={getattr(vc, 'mode', '?')}, "
             f"ping={getattr(vc, 'latency', 0) * 1000:.0f}ms"
         )
