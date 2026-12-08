@@ -24,6 +24,14 @@ async def _can_manage(ctx: commands.Context) -> bool:
     raise commands.MissingPermissions(["administrator"])
 
 
+def _row(row, key, default):
+    try:
+        value = row[key]
+    except (IndexError, KeyError):
+        return default
+    return default if value is None else value
+
+
 def raid_manager():
     return commands.check(_can_manage)
 
@@ -36,6 +44,11 @@ class AntiRaid(commands.Cog):
         self.bot = bot
         # guild_id -> deque of join timestamps, used to detect a burst of joins
         self.recent_joins: dict[int, deque] = defaultdict(deque)
+        # (guild_id, user_id) -> deque of (time, channel_id, message_id, content_key, has_link)
+        self.sb_history: dict[tuple[int, int], deque] = defaultdict(deque)
+        self.sb_handling: set[tuple[int, int]] = set()
+        # guild_id -> deque of timestamps when someone tripped the detector
+        self.sb_trips: dict[int, deque] = defaultdict(deque)
 
     @commands.hybrid_group(name="antiraid", invoke_without_command=True, description="Raid protection: join filters, lockdown, mass-join and mass-mention detection.")
     @raid_manager()
@@ -52,6 +65,9 @@ class AntiRaid(commands.Cog):
         embed.add_field(name="Mass-join trigger", value=f"{config['massjoin_count']} joins / {config['massjoin_seconds']}s")
         embed.add_field(name="Min account age", value=f"{config['min_account_age_days']} days → {config['newaccounts_action']}")
         embed.add_field(name="No-avatar filter", value=f"{'✅' if config['avatar'] else '❌'} → {config['avatar_action']}")
+        embed.add_field(name="Selfbot/token spam", value=(
+            f"{'✅' if _row(config, 'selfbot', 1) else '❌'} {_row(config, 'selfbot_messages', 6)} msgs/"
+            f"{_row(config, 'selfbot_seconds', 8)}s, {_row(config, 'selfbot_channels', 3)}+ channels → {_row(config, 'selfbot_action', 'ban')}"))
         embed.add_field(name="Lockdown", value="🔒 active" if config["lockdown"] else "off")
         embed.add_field(name="Logs", value=f"<#{config['log_channel_id']}>" if config["log_channel_id"] else "not set")
         await ctx.send(embed=embed)
@@ -279,6 +295,38 @@ class AntiRaid(commands.Cog):
         c = await db.get_antiraid_config(ctx.guild.id)
         await ctx.send(f"Mass-mention protection: **{'on' if fields['massmention'] else 'off'}** ({c['massmention_limit']}+ mentions → {c['massmention_action']})")
 
+    @antiraid.command(name="selfbot", description="Detect selfbot / user-token / rogue-bot spam raids and punish them", extras={"order": 9, "example": "antiraid selfbot on ban 6 8 3", "perms": "Server Owner, Administrator, Antiraid Admin"})
+    @raid_manager()
+    @app_commands.describe(
+        state="on or off",
+        action="kick, ban or timeout",
+        messages="Messages within the window that look like a spam burst (default 6)",
+        seconds="Window length in seconds (default 8)",
+        channels="Different channels hit within the window (default 3)",
+    )
+    async def antiraid_selfbot(self, ctx: commands.Context, state: str, action: Optional[str] = None,
+                               messages: Optional[int] = None, seconds: Optional[int] = None,
+                               channels: Optional[int] = None):
+        fields = {"selfbot": 1 if state.lower() in ON_WORDS else 0}
+        if action:
+            if action.lower() not in ("kick", "ban", "timeout"):
+                return await ctx.send("Action must be `kick`, `ban` or `timeout`.")
+            fields["selfbot_action"] = action.lower()
+        if messages is not None:
+            fields["selfbot_messages"] = max(3, min(messages, 50))
+        if seconds is not None:
+            fields["selfbot_seconds"] = max(2, min(seconds, 60))
+        if channels is not None:
+            fields["selfbot_channels"] = max(2, min(channels, 20))
+        await db.set_antiraid_config(ctx.guild.id, **fields)
+        c = await db.get_antiraid_config(ctx.guild.id)
+        await ctx.send(
+            f"Selfbot / token-spam protection: **{'on' if c['selfbot'] else 'off'}** — "
+            f"{c['selfbot_messages']}+ messages in {c['selfbot_seconds']}s across {c['selfbot_channels']}+ channels "
+            f"(or the same message in {c['selfbot_channels']}+ channels) → **{c['selfbot_action']}** + their recent messages deleted. "
+            f"Whitelist trusted bots with `antiraid whitelist add`."
+        )
+
     @antiraid.command(name="unverifiedbot", description="Block unverified or rogue bot joins", extras={"order": 8, "example": "antiraid unverifiedbot on", "perms": "Server Owner, Administrator, Antiraid Admin"})
     @raid_manager()
     async def antiraid_unverifiedbot(self, ctx: commands.Context, state: str):
@@ -465,6 +513,123 @@ class AntiRaid(commands.Cog):
                 try:
                     await ch.send(f"🚨 {member} sent a message with **{count}** mentions → {action}.",
                                   allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    pass
+
+
+    # ---------- selfbot / user-token spam ----------
+
+    @staticmethod
+    def _content_key(message: discord.Message) -> str:
+        text = re.sub(r"\s+", " ", (message.content or "").lower()).strip()
+        if not text:
+            text = "|".join(a.filename for a in message.attachments) or "|".join(
+                (e.url or e.title or "") for e in message.embeds)
+        return text[:200]
+
+    @commands.Cog.listener("on_message")
+    async def selfbot_watch(self, message: discord.Message):
+        if message.guild is None or not isinstance(message.author, discord.Member):
+            return
+        if self.bot.user and message.author.id == self.bot.user.id:
+            return
+        member = message.author
+        key = (message.guild.id, member.id)
+        if key in self.sb_handling:
+            return
+        config = await db.get_antiraid_config(message.guild.id)
+        if not config["enabled"] or not _row(config, "selfbot", 1):
+            return
+        if member.id == message.guild.owner_id:
+            return
+        n_msgs = _row(config, "selfbot_messages", 6)
+        window = _row(config, "selfbot_seconds", 8)
+        n_chans = _row(config, "selfbot_channels", 3)
+
+        now = time.time()
+        hist = self.sb_history[key]
+        hist.append((now, message.channel.id, message.id, self._content_key(message)))
+        while hist and now - hist[0][0] > max(window, 20):
+            hist.popleft()
+
+        recent = [h for h in hist if now - h[0] <= window]
+        chans = {h[1] for h in recent}
+        burst = len(recent) >= n_msgs and len(chans) >= n_chans
+
+        same_chans = set()
+        if message.content or message.attachments or message.embeds:
+            k = hist[-1][3]
+            if k:
+                same_chans = {h[1] for h in hist if h[3] == k}
+        cross_post = len(same_chans) >= n_chans
+
+        if not (burst or cross_post):
+            return
+        if await db.antiraid_is_whitelisted(message.guild.id, member.id):
+            return
+
+        self.sb_handling.add(key)
+        try:
+            await self._handle_selfbot(message, member, config, list(hist),
+                                       "same message posted across channels" if cross_post and not burst
+                                       else f"{len(recent)} messages in {window}s across {len(chans)} channels")
+        finally:
+            self.sb_history.pop(key, None)
+            self.sb_handling.discard(key)
+
+    async def _handle_selfbot(self, message: discord.Message, member: discord.Member, config, hist, why: str):
+        guild = message.guild
+        action = _row(config, "selfbot_action", "ban")
+        reason = f"Antiraid: selfbot/token spam ({why})"
+
+        # remove everything they just sent
+        by_channel: dict[int, list[int]] = defaultdict(list)
+        for _, ch_id, msg_id, _ in hist:
+            by_channel[ch_id].append(msg_id)
+        for ch_id, ids in by_channel.items():
+            ch = guild.get_channel(ch_id) or guild.get_thread(ch_id)
+            if ch is None:
+                continue
+            try:
+                if len(ids) == 1:
+                    await ch.get_partial_message(ids[0]).delete()
+                else:
+                    await ch.delete_messages([discord.Object(id=i) for i in ids[:100]], reason=reason)
+            except discord.HTTPException:
+                pass
+
+        result = action
+        try:
+            if action == "ban":
+                await guild.ban(member, reason=reason, delete_message_seconds=3600)
+            elif action == "kick":
+                await member.kick(reason=reason)
+            else:
+                await member.timeout(datetime.timedelta(hours=1), reason=reason)
+        except discord.HTTPException:
+            result = f"{action} FAILED (check my role is above theirs + permissions)"
+
+        # several accounts tripping close together = a coordinated raid -> raid mode
+        now = time.time()
+        trips = self.sb_trips[guild.id]
+        trips.append(now)
+        while trips and now - trips[0] > 60:
+            trips.popleft()
+        escalated = False
+        if len(trips) >= 3 and not config["raid_mode"]:
+            await db.set_antiraid_config(guild.id, raid_mode=1)
+            escalated = True
+
+        if config["log_channel_id"]:
+            ch = guild.get_channel(config["log_channel_id"])
+            if ch:
+                try:
+                    text = (f"🚨 **Selfbot / token spam** — {member} (`{member.id}`"
+                            f"{', bot account' if member.bot else ''}) — {why} → {result}. "
+                            f"{len(hist)} message(s) removed.")
+                    if escalated:
+                        text += "\n🔴 3+ accounts tripped within a minute — **raid mode enabled**. Use `antiraid raid off` when it's safe."
+                    await ch.send(text, allowed_mentions=discord.AllowedMentions.none())
                 except discord.HTTPException:
                     pass
 

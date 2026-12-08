@@ -280,6 +280,18 @@ CREATE TABLE IF NOT EXISTS guild_filter_words (
     PRIMARY KEY (guild_id, word)
 );
 
+CREATE TABLE IF NOT EXISTS filter_word_actions (
+    guild_id INTEGER NOT NULL,
+    word TEXT NOT NULL,
+    action TEXT NOT NULL,
+    minutes INTEGER,
+    PRIMARY KEY (guild_id, word)
+);
+
+CREATE TABLE IF NOT EXISTS schema_flags (
+    name TEXT PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS filter_exempt (
     guild_id INTEGER NOT NULL,
     kind TEXT NOT NULL,          -- 'channel' or 'role'
@@ -588,6 +600,8 @@ class Database:
             ("filter_config", "spam_action", "TEXT DEFAULT 'warn'"),
             ("filter_config", "word_action", "TEXT DEFAULT 'timeout'"),
             ("filter_config", "timeout_minutes", "INTEGER DEFAULT 5"),
+            ("filter_config", "gif_scan", "INTEGER DEFAULT 1"),
+            ("filter_config", "gif_ocr", "INTEGER DEFAULT 1"),
             ("filter_config", "match_mode", "TEXT DEFAULT 'aggressive'"),
             ("filter_config", "use_global_words", "INTEGER DEFAULT 1"),
             ("filter_config", "invite_action", "TEXT DEFAULT 'timeout'"),
@@ -612,6 +626,11 @@ class Database:
             ("tickets", "closed_at", "INTEGER"),
             ("tickets", "topic", "TEXT"),
             ("warnings", "proof", "TEXT"),
+            ("antiraid_config", "selfbot", "INTEGER DEFAULT 1"),
+            ("antiraid_config", "selfbot_action", "TEXT DEFAULT 'ban'"),
+            ("antiraid_config", "selfbot_messages", "INTEGER DEFAULT 6"),
+            ("antiraid_config", "selfbot_seconds", "INTEGER DEFAULT 8"),
+            ("antiraid_config", "selfbot_channels", "INTEGER DEFAULT 3"),
         ]
 
         for table, column, coltype in migrations:
@@ -623,6 +642,14 @@ class Database:
             except aiosqlite.OperationalError:
                 # Column already exists.
                 pass
+
+        # One-time: filtered words used to be shared across every server through the
+        # bot-wide list. Turn that off everywhere; servers keep only their own words.
+        cur = await self.conn.execute("SELECT 1 FROM schema_flags WHERE name = 'filter_global_off'")
+        if await cur.fetchone() is None:
+            await self.conn.execute("UPDATE filter_config SET use_global_words = 0")
+            await self.conn.execute("INSERT INTO schema_flags (name) VALUES ('filter_global_off')")
+            await self.conn.commit()
 
         # Copy old per-server filter words into the global filter table.
         await self.conn.execute(
@@ -1630,6 +1657,7 @@ class Database:
 
     async def clear_guild_filter_words(self, guild_id):
         cur = await self.conn.execute("DELETE FROM guild_filter_words WHERE guild_id = ?", (guild_id,))
+        await self.conn.execute("DELETE FROM filter_word_actions WHERE guild_id = ?", (guild_id,))
         await self.conn.commit()
         return cur.rowcount
 
@@ -1674,7 +1702,7 @@ class Database:
         if row is None:
             await self.conn.execute(
                 "INSERT OR IGNORE INTO filter_config "
-                "(guild_id) VALUES (?)",
+                "(guild_id, use_global_words) VALUES (?, 0)",
                 (guild_id,),
             )
             await self.conn.commit()
@@ -1745,8 +1773,37 @@ class Database:
             "WHERE guild_id = ? AND word = ?",
             (guild_id, word.lower()),
         )
+        await self.conn.execute(
+            "DELETE FROM filter_word_actions WHERE guild_id = ? AND word = ?",
+            (guild_id, word.lower()),
+        )
         await self.conn.commit()
         return cur.rowcount
+
+    # ---------- per-word punishments ----------
+
+    async def set_word_action(self, guild_id, word, action, minutes=None):
+        await self.conn.execute(
+            "INSERT INTO filter_word_actions (guild_id, word, action, minutes) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, word) DO UPDATE SET action = excluded.action, minutes = excluded.minutes",
+            (guild_id, word.lower(), action, minutes),
+        )
+        await self.conn.commit()
+
+    async def clear_word_action(self, guild_id, word):
+        cur = await self.conn.execute(
+            "DELETE FROM filter_word_actions WHERE guild_id = ? AND word = ?",
+            (guild_id, word.lower()),
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def get_word_actions(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT word, action, minutes FROM filter_word_actions WHERE guild_id = ?",
+            (guild_id,),
+        )
+        return {r["word"]: (r["action"], r["minutes"]) for r in await cur.fetchall()}
 
     async def get_guild_filter_words(self, guild_id):
         cur = await self.conn.execute(

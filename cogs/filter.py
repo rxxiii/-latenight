@@ -268,7 +268,9 @@ FILTER_OPTIONS = {
     "invite_action": ("invite_action", "actions", None, None, "What happens on an invite link (combine: delete, warn, timeout, kick, ban, dm)"),
     "timeout_minutes": ("timeout_minutes", "int", 1, 40320, "Timeout length in minutes (for timeout actions + invites)"),
     "match_mode": ("match_mode", "choice", ("aggressive", "strict"), None, "aggressive = catches bypasses, strict = whole words only"),
-    "use_global_words": ("use_global_words", "bool", None, None, "Also apply the bot-wide blocked word list (on/off)"),
+    "use_global_words": ("use_global_words", "bool", None, None, "Also apply the bot-owner's shared word list (off by default)"),
+    "gif_scan": ("gif_scan", "bool", None, None, "Scan GIFs (names, titles, tags, links) for blocked words (on/off)"),
+    "gif_ocr": ("gif_ocr", "bool", None, None, "Also read text inside GIF frames — needs GEMINI_API_KEY (on/off)"),
 }
 
 # Optional image OCR. Set GEMINI_API_KEY in the deployment environment to
@@ -580,7 +582,7 @@ class Filter(commands.Cog):
 
     async def _words_for(self, guild_id: int, config) -> list[str]:
         words = list(await db.get_guild_filter_words(guild_id))
-        if self._cfg(config, "use_global_words", 1):
+        if self._cfg(config, "use_global_words", 0):
             words += [w for w in await db.get_global_filter_words() if w not in words]
         return words
 
@@ -644,6 +646,7 @@ class Filter(commands.Cog):
             value=(
                 f"Spam → `{describe_actions(c('spam_action', 'warn'))}`\n"
                 f"Blocked word → `{describe_actions(c('word_action', 'timeout'))}`\n"
+                f"GIF scan **{'on' if c('gif_scan', 1) else 'off'}** · GIF frame OCR **{'on' if c('gif_ocr', 1) else 'off'}**\n"
                 f"Invite link → `{describe_actions(c('invite_action', 'timeout'))}`\n"
                 f"Timeout length **{c('timeout_minutes', 5)}** min"
             ),
@@ -663,8 +666,9 @@ class Filter(commands.Cog):
             inline=False,
         )
         embed.add_field(
-            name=f"Global blocked words ({len(global_words)}) — {'applied' if c('use_global_words', 1) else 'NOT applied here'}",
-            value=f"{len(global_words)} word(s) set by the bot owner (not shown).",
+            name="Shared word list",
+            value=(f"{len(global_words)} word(s) from the bot owner — "
+                   f"{'applied here' if c('use_global_words', 0) else 'NOT applied (words are per-server)'}"),
             inline=False,
         )
         embed.set_footer(text="Change settings with: filter set <option> <value>")
@@ -700,6 +704,74 @@ class Filter(commands.Cog):
         for word in word_list:
             removed += await db.remove_guild_filter_word(ctx.guild.id, word)
         await ctx.send(f"Removed {removed} word(s) from this server's blocked list.")
+
+    # ----- choose the punishment -----
+
+    @staticmethod
+    def _split_actions(text: str) -> tuple[str, int | None] | None:
+        """Parse 'timeout+warn 30' / 'ban' / 'delete dm' into (actions, minutes)."""
+        minutes = None
+        parts = []
+        for tok in re.split(r"[\s,+&/]+", text.lower().strip()):
+            if not tok:
+                continue
+            if tok.isdigit():
+                minutes = max(1, min(int(tok), 40320))
+            elif tok.rstrip("m").isdigit() and tok.endswith("m"):
+                minutes = max(1, min(int(tok[:-1]), 40320))
+            elif tok in FILTER_ACTIONS:
+                parts.append(tok)
+            else:
+                return None
+        if not parts:
+            return None
+        return "+".join(dict.fromkeys(parts)), minutes
+
+    @filter_group.command(name="punish", description="choose the default punishment for saying a filtered word", extras={"order": 4, "example": "filter punish timeout+warn 30", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(actions="Any of: delete, warn, timeout, kick, ban, dm — combine with + (add minutes for timeout)")
+    async def filter_punish(self, ctx: commands.Context, *, actions: str):
+        parsed = self._split_actions(actions)
+        if not parsed:
+            return await ctx.send(f"Pick from: {', '.join(f'`{a}`' for a in FILTER_ACTIONS)} (combine with `+`, e.g. `timeout+warn 30`).")
+        acts, minutes = parsed
+        fields = {"word_action": acts}
+        if minutes:
+            fields["timeout_minutes"] = minutes
+        await db.set_filter_config(ctx.guild.id, **fields)
+        extra = f" ({minutes} min timeout)" if minutes else ""
+        await ctx.send(f"✅ Default punishment for filtered words: `{describe_actions(acts)}`{extra}.")
+
+    @filter_group.command(name="wordpunish", description="set a different punishment for one specific filtered word", extras={"order": 5, "example": "filter wordpunish badword ban", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(word="A word already on the list", actions="delete, warn, timeout, kick, ban, dm (combine with +) — or `default` to clear")
+    async def filter_wordpunish(self, ctx: commands.Context, word: str, *, actions: str):
+        word = word.lower().strip()
+        if word not in await db.get_guild_filter_words(ctx.guild.id):
+            return await ctx.send("That word isn't on this server's list. Add it first with `filter add`.")
+        if actions.strip().lower() in ("default", "reset", "clear", "none"):
+            await db.clear_word_action(ctx.guild.id, word)
+            return await ctx.send(f"✅ `{word}` now uses the server default punishment.")
+        parsed = self._split_actions(actions)
+        if not parsed:
+            return await ctx.send(f"Pick from: {', '.join(f'`{a}`' for a in FILTER_ACTIONS)} (combine with `+`), or `default`.")
+        acts, minutes = parsed
+        await db.set_word_action(ctx.guild.id, word, acts, minutes)
+        await ctx.send(f"✅ Saying `{word}` now results in `{describe_actions(acts)}`" + (f" ({minutes} min)." if minutes else "."))
+
+    @filter_group.command(name="gifs", description="turn GIF scanning for filtered words on or off", extras={"order": 6, "example": "filter gifs on", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(state="on or off", ocr="Also read text inside GIF frames (on/off, needs GEMINI_API_KEY)")
+    async def filter_gifs(self, ctx: commands.Context, state: bool, ocr: Optional[bool] = None):
+        fields = {"gif_scan": int(state)}
+        if ocr is not None:
+            fields["gif_ocr"] = int(ocr)
+        await db.set_filter_config(ctx.guild.id, **fields)
+        cfg = await db.get_filter_config(ctx.guild.id)
+        note = "" if GEMINI_API_KEY else "\n⚠️ Frame OCR needs `GEMINI_API_KEY` on the bot; names/titles/tags/links are still scanned."
+        await ctx.send(
+            f"✅ GIF scanning **{'on' if state else 'off'}** · frame OCR **{'on' if self._cfg(cfg, 'gif_ocr', 1) else 'off'}**.{note}"
+        )
 
     # ----- bot-wide blocked words (owner only) -----
 
@@ -752,13 +824,22 @@ class Filter(commands.Cog):
     @commands.has_permissions(manage_guild=True)
     async def filter_list_words(self, ctx: commands.Context):
         words = await db.get_guild_filter_words(ctx.guild.id)
-        global_n = len(await db.get_global_filter_words())
+        overrides = await db.get_word_actions(ctx.guild.id)
+        config = await db.get_filter_config(ctx.guild.id)
+        default = describe_actions(self._cfg(config, "word_action", "timeout"))
+
+        def label(w):
+            if w in overrides:
+                a, m = overrides[w]
+                return f"`{w}` → {describe_actions(a)}" + (f" {m}m" if m else "")
+            return f"`{w}`"
+
         embed = discord.Embed(
             title=f"Filtered words ({len(words)})",
-            description=(", ".join(f"`{w}`" for w in sorted(words))[:3900] or "No words yet. Add some with `filter add`."),
+            description=("\n".join(label(w) for w in sorted(words))[:3900] or "No words yet. Add some with `filter add`."),
             color=discord.Color.blurple(),
         )
-        embed.set_footer(text=f"{global_n} additional global word(s) set by the bot owner (not shown)")
+        embed.set_footer(text=f"Default punishment: {default} · change with `filter punish` / `filter wordpunish`")
         await ctx.send(embed=embed)
 
     @filter_group.command(name="reset", description="remove all filtered words at once", extras={"order": 18, "example": "filter reset", "perms": "Manage Server"})
@@ -931,7 +1012,7 @@ class Filter(commands.Cog):
             duplicate_count=DUPLICATE_MESSAGE_COUNT, duplicate_seconds=DUPLICATE_WINDOW_SECONDS,
             mention_limit=MASS_MENTION_THRESHOLD, caps_percent=0, emoji_limit=0,
             spam_action="warn", word_action="timeout", invite_action="timeout", timeout_minutes=5,
-            match_mode="aggressive", use_global_words=1,
+            match_mode="aggressive", use_global_words=0, gif_scan=1, gif_ocr=1,
         )
         await ctx.send("✅ Filter limits and actions reset to defaults (blocked words and exemptions were kept).")
 
@@ -1071,7 +1152,17 @@ class Filter(commands.Cog):
                 return ""
 
             mime = content_type if content_type in image_types else "image/jpeg"
+            return await self._ocr_bytes(image_bytes, mime)
+        except (aiohttp.ClientError, asyncio.TimeoutError, discord.HTTPException):
+            return ""
+        except Exception:
+            return ""
 
+    async def _ocr_bytes(self, image_bytes: bytes, mime: str) -> str:
+        """Run Gemini OCR/classification on raw image bytes."""
+        if not GEMINI_API_KEY or not image_bytes:
+            return ""
+        try:
             prompt = (
                 "Analyze this uploaded image for server content moderation. "
                 "First read any clearly visible text, then classify the visual "
@@ -1169,6 +1260,113 @@ class Filter(commands.Cog):
 
         return None
 
+    GIF_HOSTS = ("tenor.com", "giphy.com", "imgur.com", "gfycat.com", "klipy.com", "media.discordapp.net", "cdn.discordapp.com")
+
+    @staticmethod
+    def _slug_text(url: str) -> str:
+        """Turn a GIF link into searchable words: /view/bad-word-gif-123 -> 'bad word gif'."""
+        try:
+            path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+        except Exception:
+            return ""
+        return re.sub(r"[-_+/.]+", " ", path)
+
+    async def _gif_frames(self, data: bytes) -> list[bytes]:
+        """Pull up to 3 frames out of a GIF with ffmpeg (start, middle-ish, later)."""
+        import shutil
+        import tempfile
+        if not shutil.which("ffmpeg"):
+            return []
+        frames: list[bytes] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "in.gif")
+            with open(src, "wb") as f:
+                f.write(data)
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-v", "error", "-i", src, "-vf", "fps=1,scale='min(640,iw)':-2",
+                "-frames:v", "6", os.path.join(tmp, "f%02d.png"),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=15)
+            except asyncio.TimeoutError:
+                proc.kill()
+                return []
+            names = sorted(n for n in os.listdir(tmp) if n.startswith("f"))
+            pick = [names[i] for i in sorted({0, len(names) // 2, len(names) - 1})] if names else []
+            for n in pick:
+                with open(os.path.join(tmp, n), "rb") as f:
+                    frames.append(f.read())
+        return frames
+
+    async def _download(self, url: str) -> bytes:
+        try:
+            timeout = aiohttp.ClientTimeout(total=12)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url) as r:
+                    if r.status != 200:
+                        return b""
+                    data = await r.content.read(MAX_IMAGE_BYTES + 1)
+                    return data if len(data) <= MAX_IMAGE_BYTES else b""
+        except Exception:
+            return b""
+
+    async def _check_gifs(self, message: discord.Message, words: list[str], mode: str, use_ocr: bool) -> str | None:
+        texts: list[str] = []
+        gif_urls: list[str] = []
+
+        for a in message.attachments:
+            if a.filename.lower().endswith(".gif") or (a.content_type or "").lower() == "image/gif":
+                texts.append(re.sub(r"[-_.]+", " ", a.filename))
+                if getattr(a, "description", None):
+                    texts.append(a.description)
+                gif_urls.append(a.url)
+
+        for e in message.embeds:
+            is_gif = e.type == "gifv" or any(h in (e.url or "") for h in ("tenor.com", "giphy.com", "klipy.com", "gfycat.com")) \
+                or (e.url or "").lower().split("?")[0].endswith(".gif")
+            if not is_gif:
+                continue
+            for part in (e.title, e.description, e.author.name if e.author else None):
+                if part:
+                    texts.append(part)
+            for u in (e.url, getattr(e.thumbnail, "url", None), getattr(e.video, "url", None), getattr(e.image, "url", None)):
+                if u:
+                    texts.append(self._slug_text(u))
+            thumb = getattr(e.thumbnail, "url", None) or getattr(e.image, "url", None)
+            if thumb:
+                gif_urls.append(thumb)
+
+        # GIF links pasted as plain text (the embed may not exist yet)
+        for u in re.findall(r"https?://\S+", message.content or ""):
+            if any(h in u.lower() for h in self.GIF_HOSTS):
+                texts.append(self._slug_text(u))
+
+        for t in texts:
+            hit = find_filter_match(t, words, mode)
+            if hit:
+                return hit
+
+        if use_ocr and GEMINI_API_KEY and gif_urls:
+            for url in gif_urls[:2]:
+                data = await self._download(url)
+                if not data:
+                    continue
+                if data[:3] == b"GIF":
+                    frames = await self._gif_frames(data)
+                    mimes = ["image/png"] * len(frames)
+                else:
+                    frames, mimes = [data], ["image/jpeg" if data[:2] == b"\xff\xd8" else "image/png"]
+                for img, mime in zip(frames, mimes):
+                    out = await self._ocr_bytes(img, mime)
+                    if not out:
+                        continue
+                    m = re.search(r"TEXT\s*=\s*(.*)$", out, re.IGNORECASE | re.DOTALL)
+                    hit = find_filter_match((m.group(1) if m else out).strip(), words, mode)
+                    if hit:
+                        return hit
+        return None
+
     async def _check_message(self, message: discord.Message) -> bool:
         """Runs the word-filter and invite-filter checks on a message
         (used for new messages, edited messages, and ,filter scan).
@@ -1188,17 +1386,35 @@ class Filter(commands.Cog):
         action = self._cfg(config, "word_action", "timeout")
         minutes = self._cfg(config, "timeout_minutes", WORD_TIMEOUT_MINUTES)
 
+        overrides = await db.get_word_actions(message.guild.id)
+
+        def punish_for(word: str | None):
+            if word and word in overrides:
+                a, m = overrides[word]
+                return a, (m or minutes)
+            return action, minutes
+
         # Check normal text first.
         matched = find_filter_match(message.content, words, mode) if message.content and words else None
         if matched:
-            await self._apply_action(message, "using a blocked word", action, minutes)
+            a, m = punish_for(matched)
+            await self._apply_action(message, "using a blocked word", a, m)
             return True
+
+        # GIFs: file names, embed titles/tags and Tenor/Giphy link slugs, then frames.
+        if words and self._cfg(config, "gif_scan", 1):
+            gif_match = await self._check_gifs(message, words, mode, bool(self._cfg(config, "gif_ocr", 1)))
+            if gif_match:
+                a, m = punish_for(gif_match)
+                await self._apply_action(message, "a blocked word in a GIF", a, m)
+                return True
 
         # Then inspect image attachments. This catches blocked words rendered
         # inside screenshots, memes, photos, GIFs, etc. when OCR can read them.
         image_match = await self._check_image_attachments(message, words, mode)
         if image_match:
-            await self._apply_action(message, "a blocked word in an image", action, minutes)
+            a, m = punish_for(image_match)
+            await self._apply_action(message, "a blocked word in an image", a, m)
             return True
 
         if config["invites"] and message.content:
@@ -1292,6 +1508,26 @@ class Filter(commands.Cog):
         if after.author.bot or after.guild is None or before.content == after.content:
             return
         await self._check_message(after)
+
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        """GIF links get their embed (title/tags) a moment after posting, which arrives
+        as an embed-only update. Re-check so those GIFs are scanned too."""
+        if payload.guild_id is None or not payload.data.get("embeds"):
+            return
+        cached = payload.cached_message
+        if cached is not None and cached.content != payload.data.get("content", cached.content):
+            return  # content edits are handled by on_message_edit
+        channel = self.bot.get_channel(payload.channel_id)
+        if channel is None or not hasattr(channel, "fetch_message"):
+            return
+        try:
+            msg = await channel.fetch_message(payload.message_id)  # fresh copy has the new embeds
+        except discord.HTTPException:
+            return
+        if msg.author.bot or msg.guild is None:
+            return
+        await self._check_message(msg)
 
 
 async def setup(bot: commands.Bot):
