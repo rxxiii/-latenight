@@ -607,11 +607,15 @@ class Music(commands.Cog):
             options="-vn",
         )
         vc.play(src, after=lambda e: _log.warning(f"[music] voicetest finished: {e}"))
-        dave = getattr(vc, "dave_session", None)
-        await ctx.send(
-            "🔊 Playing a 4-second beep. Did you hear it?\n"
-            f"`voice: {type(vc).__name__}, dave_session: {'yes' if dave else 'no'}`"
+        conn = getattr(vc, "_connection", None)
+        info = (
+            f"dave_version={getattr(conn, 'dave_protocol_version', '?')}, "
+            f"can_encrypt={getattr(conn, 'can_encrypt', '?')}, "
+            f"mode={getattr(vc, 'mode', '?')}, "
+            f"ping={getattr(vc, 'latency', 0) * 1000:.0f}ms"
         )
+        _log.warning(f"[music] voicetest: {info}")
+        await ctx.send(f"🔊 Playing a 4-second beep. Did you hear it?\n`{info}`")
 
     @commands.hybrid_command(name="play", aliases=["p"], description="Queue a track.")
     @commands.guild_only()
