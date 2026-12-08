@@ -81,6 +81,29 @@ EQ_PRESETS = {
 }
 
 
+def _patch_dave_can_encrypt():
+    """discord.py decides whether to encrypt voice frames from `dave_session.ready`.
+    Some davey builds report ready=False even after the DAVE group was joined, which makes
+    the bot send plaintext audio that every client silently drops. Prefer the session's own
+    `can_encrypt` flag ("has a key to encrypt with"), falling back to `ready`."""
+    try:
+        from discord.voice_state import VoiceConnectionState
+
+        def can_encrypt(self) -> bool:
+            sess = self.dave_session
+            if self.dave_protocol_version == 0 or sess is None:
+                return False
+            flag = getattr(sess, "can_encrypt", None)
+            return bool(flag) if isinstance(flag, bool) else bool(sess.ready)
+
+        VoiceConnectionState.can_encrypt = property(can_encrypt)
+    except Exception as exc:  # pragma: no cover
+        logging.getLogger("bleedclone").warning(f"[music] could not patch DAVE check: {exc}")
+
+
+_patch_dave_can_encrypt()
+
+
 class YouTubeBlocked(RuntimeError):
     """YouTube refused us (login wall / bot check / rate limit / no formats).
     Not fatal: the player falls back to SoundCloud, which needs no cookies."""
@@ -655,6 +678,8 @@ class Music(commands.Cog):
             f"dave_version={getattr(conn, 'dave_protocol_version', '?')}, "
             f"can_encrypt={getattr(conn, 'can_encrypt', '?')}, "
             f"session={getattr(getattr(conn, 'dave_session', None), 'status', None)}, "
+            f"ready={getattr(getattr(conn, 'dave_session', None), 'ready', None)}, "
+            f"sess_can_encrypt={getattr(getattr(conn, 'dave_session', None), 'can_encrypt', None)}, "
             f"epoch={getattr(getattr(conn, 'dave_session', None), 'epoch', None)}, "
             f"users={len(getattr(getattr(conn, 'dave_session', None), 'get_user_ids', lambda: [])())}, "
             f"mode={getattr(vc, 'mode', '?')}, "

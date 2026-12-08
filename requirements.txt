@@ -1,5 +1,5 @@
 discord.py>=2.7.0
-davey
+davey>=0.1.0,<0.2
 aioSQLite>=0.20.0
 python-dotenv>=1.0.1
 aiohttp>=3.9.0
