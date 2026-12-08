@@ -186,7 +186,7 @@ class AntiNuke(commands.Cog):
     @commands.hybrid_group(name="antinuke", aliases=["an"], invoke_without_command=True)
     @antinuke_manager()
     async def antinuke(self, ctx: commands.Context):
-        await self._send_settings(ctx)
+        await ctx.send_help(ctx.command)
 
     async def _send_settings(self, ctx: commands.Context):
         config = await db.get_antinuke_config(ctx.guild.id)
@@ -204,24 +204,78 @@ class AntiNuke(commands.Cog):
             )
         await ctx.send(embed=embed)
 
-    @antinuke.command(name="settings", aliases=["config"], description="Show antinuke settings.")
+    @antinuke.command(
+        name="edit", aliases=["setup"],
+        description="configure any protection module or set up anti-nuke",
+        extras={"order": 1, "example": "antinuke edit ban on 3 60 ban", "perms": "Server Owner, Administrator, Antinuke Admin"},
+    )
+    @antinuke_manager()
+    @app_commands.describe(module="ban, kick, role, channel, botadd, vanity or all (omit for quick setup)",
+                           state="on or off", threshold="Actions allowed in the window",
+                           seconds="Time window", punishment="ban, kick or strip")
+    async def antinuke_edit(self, ctx, module: Optional[str] = None, state: str = "on",
+                            threshold: Optional[int] = None, seconds: Optional[int] = None,
+                            punishment: Optional[str] = None):
+        """Quick setup when run alone; otherwise edit one module (or `all`)."""
+        if module is None:
+            await db.set_antinuke_config(ctx.guild.id, enabled=1, **{m: 1 for m in MODULES})
+            await ctx.send("🛡️ Antinuke set up: enabled with every module on. Tune one with "
+                           "`antinuke edit <module> on <threshold> <seconds> <ban|kick|strip>`.")
+            return await self._send_settings(ctx)
+        module = module.lower()
+        if module == "all":
+            for m in MODULES:
+                await self._set_module(ctx, m, state, threshold, seconds, punishment)
+            return
+        if module not in MODULES:
+            return await ctx.send(f"Module must be one of: {', '.join(MODULES)}, all.")
+        await self._set_module(ctx, module, state, threshold, seconds, punishment)
+
+    @antinuke.command(
+        name="toggle", description="enable or disable the anti-nuke system",
+        extras={"order": 3, "example": "antinuke toggle", "perms": "Server Owner, Administrator, Antinuke Admin"},
+    )
+    @antinuke_manager()
+    async def antinuke_toggle(self, ctx):
+        config = await db.get_antinuke_config(ctx.guild.id)
+        new = 0 if config["enabled"] else 1
+        await db.set_antinuke_config(ctx.guild.id, enabled=new)
+        await ctx.send(f"🛡️ Antinuke **{'enabled' if new else 'disabled'}**.")
+
+    @antinuke.command(
+        name="whitelisted", description="shows all antinuke owners, admins, whitelisted users, and bots",
+        extras={"order": 10, "example": "antinuke whitelisted", "perms": "Server Owner, Administrator, Antinuke Admin"},
+    )
+    @antinuke_manager()
+    async def antinuke_whitelisted(self, ctx):
+        wl = await db.antinuke_whitelist_list(ctx.guild.id)
+        admins = await db.guard_admin_list(ctx.guild.id, "antinuke")
+        bots = [m for m in ctx.guild.members if m.bot and m.id in wl]
+        embed = discord.Embed(title="Antinuke bypass list", color=discord.Color.blurple())
+        embed.add_field(name="Owner", value=f"<@{ctx.guild.owner_id}>", inline=False)
+        embed.add_field(name="Admins", value=", ".join(f"<@{i}>" for i in admins) or "none", inline=False)
+        embed.add_field(name="Whitelisted users", value=", ".join(f"<@{i}>" for i in wl if i not in {b.id for b in bots}) or "none", inline=False)
+        embed.add_field(name="Whitelisted bots", value=", ".join(b.mention for b in bots) or "none", inline=False)
+        await ctx.send(embed=embed)
+
+    @antinuke.command(name="settings", aliases=['config'], description="shows current protection toggles, thresholds & punishments", extras={"order": 9, "example": "antinuke settings", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     async def antinuke_settings(self, ctx: commands.Context):
         await self._send_settings(ctx)
 
-    @antinuke.command(name="enable", aliases=["on"])
+    @antinuke.command(name="enable", aliases=['on'], hidden=True, description="enable antinuke", extras={"order": 90, "example": "antinuke enable", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     async def antinuke_enable(self, ctx: commands.Context):
         await db.set_antinuke_config(ctx.guild.id, enabled=1)
         await ctx.send("🛡️ Antinuke enabled.")
 
-    @antinuke.command(name="disable", aliases=["off"])
+    @antinuke.command(name="disable", aliases=['off'], hidden=True, description="disable antinuke", extras={"order": 91, "example": "antinuke disable", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     async def antinuke_disable(self, ctx: commands.Context):
         await db.set_antinuke_config(ctx.guild.id, enabled=0)
         await ctx.send("Antinuke disabled.")
 
-    @antinuke.command(name="logs", aliases=["logging", "log"])
+    @antinuke.command(name="logging", aliases=['logs', 'log'], description="set or remove the antinuke log channel", extras={"order": 4, "example": "antinuke logging #logs", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     @app_commands.describe(channel="Channel where antinuke actions get logged (omit to clear)")
     async def antinuke_logs(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
@@ -256,44 +310,43 @@ class AntiNuke(commands.Cog):
             f"({o['threshold']} per {o['time']}s → {o['do']})"
         )
 
-    @antinuke.command(name="ban")
+    @antinuke.command(name="ban", hidden=True, description="configure the ban protection module", extras={"order": 92, "example": "antinuke ban on 3 60 ban", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     @app_commands.describe(state="on or off", threshold="Bans allowed before punishing", seconds="Time window", punishment="ban, kick or strip")
     async def antinuke_ban(self, ctx, state: str, threshold: Optional[int] = None, seconds: Optional[int] = None, punishment: Optional[str] = None):
         await self._set_module(ctx, "ban", state, threshold, seconds, punishment)
 
-    @antinuke.command(name="kick")
+    @antinuke.command(name="kick", hidden=True, description="configure the kick protection module", extras={"order": 92, "example": "antinuke kick on 3 60 ban", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     @app_commands.describe(state="on or off", threshold="Kicks allowed before punishing", seconds="Time window", punishment="ban, kick or strip")
     async def antinuke_kick(self, ctx, state: str, threshold: Optional[int] = None, seconds: Optional[int] = None, punishment: Optional[str] = None):
         await self._set_module(ctx, "kick", state, threshold, seconds, punishment)
 
-    @antinuke.command(name="role")
+    @antinuke.command(name="role", hidden=True, description="configure the role protection module", extras={"order": 92, "example": "antinuke role on 3 60 ban", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     @app_commands.describe(state="on or off", threshold="Role changes allowed", seconds="Time window", punishment="ban, kick or strip")
     async def antinuke_role(self, ctx, state: str, threshold: Optional[int] = None, seconds: Optional[int] = None, punishment: Optional[str] = None):
         await self._set_module(ctx, "role", state, threshold, seconds, punishment)
 
-    @antinuke.command(name="channel")
+    @antinuke.command(name="channel", hidden=True, description="configure the channel protection module", extras={"order": 92, "example": "antinuke channel on 3 60 ban", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     @app_commands.describe(state="on or off", threshold="Channel changes allowed", seconds="Time window", punishment="ban, kick or strip")
     async def antinuke_channel(self, ctx, state: str, threshold: Optional[int] = None, seconds: Optional[int] = None, punishment: Optional[str] = None):
         await self._set_module(ctx, "channel", state, threshold, seconds, punishment)
 
-    @antinuke.command(name="botadd")
+    @antinuke.command(name="botadd", hidden=True, description="configure the botadd protection module", extras={"order": 92, "example": "antinuke botadd on 3 60 ban", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     @app_commands.describe(state="on or off", punishment="ban, kick or strip")
     async def antinuke_botadd(self, ctx, state: str, punishment: Optional[str] = None):
         await self._set_module(ctx, "botadd", state, None, None, punishment)
 
-    @antinuke.command(name="vanity")
+    @antinuke.command(name="vanity", hidden=True, description="configure the vanity protection module", extras={"order": 92, "example": "antinuke vanity on 3 60 ban", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     @app_commands.describe(state="on or off", punishment="ban, kick or strip")
     async def antinuke_vanity(self, ctx, state: str, punishment: Optional[str] = None):
         await self._set_module(ctx, "vanity", state, None, None, punishment)
 
-    @antinuke.command(name="permissions", aliases=["permguard", "guard"],
-                      description="Punish anyone who hands out dangerous permissions.")
+    @antinuke.command(name="permissions", aliases=['permguard', 'guard'], description="Guard dangerous Discord permissions when members grant or remove them", extras={"order": 2, "example": "antinuke permissions on", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     @app_commands.describe(state="on or off")
     async def antinuke_permissions(self, ctx, state: str):
@@ -303,7 +356,7 @@ class AntiNuke(commands.Cog):
             f"{', '.join(DANGEROUS_PERMS[:4])}… to others is blocked for non-whitelisted users."
         )
 
-    @antinuke.command(name="reset", description="Reset all antinuke settings, whitelist and snapshots.")
+    @antinuke.command(name="reset", description="completely resets the entire antinuke system to default state", extras={"order": 11, "example": "antinuke reset", "perms": "Administrator"})
     @commands.has_permissions(administrator=True)
     async def antinuke_reset(self, ctx):
         await db.reset_antinuke(ctx.guild.id)
@@ -311,7 +364,7 @@ class AntiNuke(commands.Cog):
 
     # ---- admins ----
 
-    @antinuke.group(name="admin", invoke_without_command=True, description="Members who can manage antinuke.")
+    @antinuke.group(name="admin", invoke_without_command=True, description="allows users to manage protection settings", extras={"order": 7, "example": "antinuke admin add @user", "perms": "Server Owner"})
     @antinuke_manager()
     async def antinuke_admin(self, ctx):
         ids = await db.guard_admin_list(ctx.guild.id, "antinuke")
@@ -331,13 +384,13 @@ class AntiNuke(commands.Cog):
         await db.guard_admin_remove(ctx.guild.id, member.id, "antinuke")
         await ctx.send(f"{member.mention} is no longer an antinuke admin.")
 
-    @antinuke.command(name="unadmin", description="Remove an antinuke admin (owner only).")
+    @antinuke.command(name="unadmin", description="prevents an admin from managing protection settings", extras={"order": 8, "example": "antinuke unadmin @user", "perms": "Server Owner"})
     async def antinuke_unadmin(self, ctx, member: discord.Member):
         await ctx.invoke(self.antinuke_admin_remove, member=member)
 
     # ---- whitelist ----
 
-    @antinuke.group(name="whitelist", aliases=["wl", "whitelisted"], invoke_without_command=True)
+    @antinuke.group(name="whitelist", aliases=["wl"], invoke_without_command=True, description="allows users to bypass the antinuke system", extras={"order": 5, "example": "antinuke whitelist add @user", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     async def antinuke_whitelist(self, ctx):
         await ctx.invoke(self.antinuke_whitelist_list)
@@ -364,15 +417,14 @@ class AntiNuke(commands.Cog):
             return await ctx.send("No one is whitelisted.")
         await ctx.send("\n".join(f"<@{i}>" for i in ids))
 
-    @antinuke.command(name="uwl", description="Remove a member from the antinuke whitelist.")
+    @antinuke.command(name="unwhitelist", aliases=['uwl'], description="prevents a user from bypassing the antinuke system", extras={"order": 6, "example": "antinuke unwhitelist @user", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     async def antinuke_uwl(self, ctx, member: discord.Member):
         await ctx.invoke(self.antinuke_whitelist_remove, member=member)
 
     # ---- restore ----
 
-    @antinuke.group(name="restore", invoke_without_command=True,
-                    description="List or restore recently deleted channels and roles.")
+    @antinuke.group(name="restore", invoke_without_command=True, description="restore channels and roles deleted during a raid", extras={"order": 12, "example": "antinuke restore run all", "perms": "Server Owner, Administrator, Antinuke Admin"})
     @antinuke_manager()
     async def antinuke_restore(self, ctx):
         rows = await db.snapshot_list(ctx.guild.id)

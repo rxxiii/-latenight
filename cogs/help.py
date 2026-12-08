@@ -8,6 +8,8 @@ and optional Dashboard / Support link buttons (set DASHBOARD_URL / SUPPORT_URL).
 
 import os
 
+from typing import Optional
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -274,6 +276,124 @@ class HelpView(discord.ui.View):
         return embed
 
 
+
+def _command_permissions(command: commands.Command) -> str:
+    """Human-readable permission requirement for a command card."""
+    perms = command.extras.get("perms")
+    if perms:
+        return perms
+    found: list[str] = []
+    for check in command.checks:
+        for cell in getattr(check, "__closure__", None) or ():
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            if isinstance(val, dict) and val and all(isinstance(k, str) for k in val):
+                found += [k.replace("_", " ").title() for k, v in val.items() if v is True]
+    return ", ".join(dict.fromkeys(found)) or "Everyone"
+
+
+def group_pages(group: commands.Group) -> list[commands.Command]:
+    subs = [c for c in group.commands if not c.hidden]
+    return sorted(subs, key=lambda c: (c.extras.get("order", 999), c.name))
+
+
+class GroupJumpSelect(discord.ui.Select):
+    def __init__(self, parent: "GroupHelpView"):
+        self.group_view = parent
+        options = [
+            discord.SelectOption(label=c.name[:100], value=str(i), description=short_doc(c)[:100] or None)
+            for i, c in enumerate(parent.pages[:25])
+        ]
+        super().__init__(placeholder="Jump to a command", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        self.group_view.index = int(self.values[0])
+        await interaction.response.edit_message(content=f"Jumped to **{self.group_view.pages[self.group_view.index].name}**.", view=None)
+        if self.group_view.message:
+            await self.group_view.message.edit(embed=self.group_view.embed(), view=self.parent)
+
+
+class GroupJumpView(discord.ui.View):
+    def __init__(self, parent: "GroupHelpView"):
+        super().__init__(timeout=60)
+        self.add_item(GroupJumpSelect(parent))
+
+
+class GroupHelpView(discord.ui.View):
+    """One card per subcommand of a group, with a 'Jump to a command' menu."""
+
+    def __init__(self, cog: "Help", group: commands.Group, author_id: int, prefix: str):
+        super().__init__(timeout=180)
+        self.cog, self.group, self.author_id, self.prefix = cog, group, author_id, prefix
+        self.pages = group_pages(group)
+        self.index = 0
+        self.message: Optional[discord.Message] = None
+
+    def embed(self) -> discord.Embed:
+        cmd = self.pages[self.index]
+        bot = self.cog.bot
+        embed = discord.Embed(
+            title=f"Command: {cmd.qualified_name}",
+            description=(cmd.description or cmd.short_doc or cmd.help or "No description.").strip()[:1000],
+            color=EMBED_COLOR,
+        )
+        if bot.user:
+            embed.set_author(name=bot.user.display_name, icon_url=bot.user.display_avatar.url)
+        if cmd.aliases:
+            embed.add_field(name="Aliases", value=", ".join(a.title() for a in cmd.aliases), inline=False)
+        embed.add_field(name="Permissions", value=_command_permissions(cmd), inline=False)
+        sig = f" {cmd.signature}" if cmd.signature else ""
+        syntax = f"{cmd.qualified_name}{sig}"
+        example = cmd.extras.get("example") or cmd.qualified_name
+        embed.add_field(
+            name="How To Use",
+            value=f"```\nSyntax:  {syntax}\nExample: {example}\n```",
+            inline=False,
+        )
+        embed.set_footer(text=f"Command {self.index + 1}/{len(self.pages)}")
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("This menu isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
+    async def prev(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.index = (self.index - 1) % len(self.pages)
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
+    async def next(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.index = (self.index + 1) % len(self.pages)
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Jump to a command", style=discord.ButtonStyle.secondary, emoji="📜")
+    async def jump(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(view=GroupJumpView(self), ephemeral=True)
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
+async def send_command_help(ctx: commands.Context, cog: "Help", command: commands.Command):
+    """Groups with subcommands get the paged card; everything else gets the plain embed."""
+    if isinstance(command, commands.Group) and group_pages(command):
+        view = GroupHelpView(cog, command, ctx.author.id, ctx.clean_prefix)
+        view.message = await ctx.send(embed=view.embed(), view=view)
+        return view.message
+    return await ctx.send(embed=cog.command_embed(command, ctx.clean_prefix))
+
+
 class HelpContext(commands.Context):
     """Context whose send_help() uses our embeds. Needed because the default help
     command is disabled, and many commands call `ctx.send_help(ctx.command)` when
@@ -287,7 +407,7 @@ class HelpContext(commands.Context):
         if isinstance(entity, str):
             entity = self.bot.get_command(entity)
         if isinstance(entity, commands.Command):
-            return await self.send(embed=cog.command_embed(entity, prefix))
+            return await send_command_help(self, cog, entity)
         view = HelpView(cog, self.author.id, prefix)
         view.message = await self.send(embed=view.current_embed(), view=view)
         return view.message
@@ -361,7 +481,7 @@ class Help(commands.Cog):
             found = self.bot.get_command(command.strip().lstrip(prefix))
             if found is None or found.hidden:
                 return await ctx.send(f"No command called `{command}`. Try `{prefix}help` and use the Search button.")
-            return await ctx.send(embed=self.command_embed(found, prefix))
+            return await send_command_help(ctx, self, found)
 
         view = HelpView(self, ctx.author.id, prefix)
         message = await ctx.send(embed=view.current_embed(), view=view)
