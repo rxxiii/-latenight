@@ -493,7 +493,7 @@ class Music(commands.Cog):
                 # We stopped this source on purpose (EQ change / disconnect) —
                 # don't advance the queue.
                 return
-            if time.time() - state.segment_start_time < 5 and seek == 0 and not track.force_soundcloud:
+            if time.time() - state.segment_start_time < 20 and seek == 0 and not track.force_soundcloud:
                 # Died right after starting (e.g. YouTube answered the stream with 403):
                 # retry the same song once from SoundCloud instead of going silent.
                 track.force_soundcloud = True
