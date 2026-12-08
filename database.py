@@ -179,6 +179,77 @@ CREATE TABLE IF NOT EXISTS antiraid_config (
     log_channel_id INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS guard_admins (
+    guild_id INTEGER,
+    user_id INTEGER,
+    scope TEXT,
+    PRIMARY KEY (guild_id, user_id, scope)
+);
+
+CREATE TABLE IF NOT EXISTS antinuke_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER,
+    kind TEXT,
+    name TEXT,
+    data TEXT,
+    created_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS mod_cases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER,
+    case_no INTEGER,
+    user_id INTEGER,
+    moderator_id INTEGER,
+    action TEXT,
+    reason TEXT,
+    created_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS case_proof (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER,
+    case_no INTEGER,
+    url TEXT
+);
+
+CREATE TABLE IF NOT EXISTS warn_punish (
+    guild_id INTEGER,
+    count INTEGER,
+    action TEXT,
+    minutes INTEGER DEFAULT 0,
+    PRIMARY KEY (guild_id, count)
+);
+
+CREATE TABLE IF NOT EXISTS ticket_blacklist (
+    guild_id INTEGER,
+    user_id INTEGER,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS ticket_staff (
+    guild_id INTEGER,
+    role_id INTEGER,
+    PRIMARY KEY (guild_id, role_id)
+);
+
+CREATE TABLE IF NOT EXISTS feeds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER,
+    channel_id INTEGER,
+    kind TEXT,
+    url TEXT,
+    last_id TEXT,
+    UNIQUE (guild_id, channel_id, url)
+);
+
+CREATE TABLE IF NOT EXISTS role_backups (
+    guild_id INTEGER,
+    user_id INTEGER,
+    role_ids TEXT,
+    PRIMARY KEY (guild_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS antiraid_whitelist (
     guild_id INTEGER,
     user_id INTEGER,
@@ -514,6 +585,17 @@ class Database:
             ("filter_config", "match_mode", "TEXT DEFAULT 'aggressive'"),
             ("filter_config", "use_global_words", "INTEGER DEFAULT 1"),
             ("filter_config", "invite_action", "TEXT DEFAULT 'timeout'"),
+            ("antinuke_config", "channel", "INTEGER DEFAULT 1"),
+            ("antinuke_config", "opts", "TEXT DEFAULT '{}'"),
+            ("antinuke_config", "permguard", "INTEGER DEFAULT 0"),
+            ("antiraid_config", "avatar", "INTEGER DEFAULT 0"),
+            ("antiraid_config", "avatar_action", "TEXT DEFAULT 'kick'"),
+            ("antiraid_config", "lockdown", "INTEGER DEFAULT 0"),
+            ("antiraid_config", "newaccounts_action", "TEXT DEFAULT 'kick'"),
+            ("tickets", "claimed_by", "INTEGER"),
+            ("tickets", "closed_at", "INTEGER"),
+            ("tickets", "topic", "TEXT"),
+            ("warnings", "proof", "TEXT"),
         ]
 
         for table, column, coltype in migrations:
@@ -1249,6 +1331,283 @@ class Database:
             (guild_id, user_id),
         )
         return (await cur.fetchone()) is not None
+
+
+    # ============================================================
+    # GUARD ADMINS / SNAPSHOTS / CASES / FEEDS (batch 3)
+    # ============================================================
+
+    async def guard_admin_add(self, guild_id, user_id, scope):
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO guard_admins (guild_id, user_id, scope) VALUES (?, ?, ?)",
+            (guild_id, user_id, scope),
+        )
+        await self.conn.commit()
+
+    async def guard_admin_remove(self, guild_id, user_id, scope):
+        await self.conn.execute(
+            "DELETE FROM guard_admins WHERE guild_id = ? AND user_id = ? AND scope = ?",
+            (guild_id, user_id, scope),
+        )
+        await self.conn.commit()
+
+    async def guard_admin_list(self, guild_id, scope):
+        cur = await self.conn.execute(
+            "SELECT user_id FROM guard_admins WHERE guild_id = ? AND scope = ?",
+            (guild_id, scope),
+        )
+        return [r["user_id"] for r in await cur.fetchall()]
+
+    async def guard_is_admin(self, guild_id, user_id, scope):
+        cur = await self.conn.execute(
+            "SELECT 1 FROM guard_admins WHERE guild_id = ? AND user_id = ? AND scope = ?",
+            (guild_id, user_id, scope),
+        )
+        return (await cur.fetchone()) is not None
+
+    async def snapshot_add(self, guild_id, kind, name, data_json):
+        import time as _t
+        await self.conn.execute(
+            "INSERT INTO antinuke_snapshots (guild_id, kind, name, data, created_at) VALUES (?, ?, ?, ?, ?)",
+            (guild_id, kind, name, data_json, int(_t.time())),
+        )
+        await self.conn.execute(
+            "DELETE FROM antinuke_snapshots WHERE guild_id = ? AND id NOT IN "
+            "(SELECT id FROM antinuke_snapshots WHERE guild_id = ? ORDER BY id DESC LIMIT 50)",
+            (guild_id, guild_id),
+        )
+        await self.conn.commit()
+
+    async def snapshot_list(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT * FROM antinuke_snapshots WHERE guild_id = ? ORDER BY id DESC",
+            (guild_id,),
+        )
+        return await cur.fetchall()
+
+    async def snapshot_delete(self, snap_id):
+        await self.conn.execute("DELETE FROM antinuke_snapshots WHERE id = ?", (snap_id,))
+        await self.conn.commit()
+
+    async def reset_antinuke(self, guild_id):
+        for t in ("antinuke_config", "antinuke_whitelist", "antinuke_snapshots"):
+            await self.conn.execute(f"DELETE FROM {t} WHERE guild_id = ?", (guild_id,))
+        await self.conn.execute("DELETE FROM guard_admins WHERE guild_id = ? AND scope = 'antinuke'", (guild_id,))
+        await self.conn.commit()
+
+    async def reset_antiraid(self, guild_id):
+        for t in ("antiraid_config", "antiraid_whitelist"):
+            await self.conn.execute(f"DELETE FROM {t} WHERE guild_id = ?", (guild_id,))
+        await self.conn.execute("DELETE FROM guard_admins WHERE guild_id = ? AND scope = 'antiraid'", (guild_id,))
+        await self.conn.commit()
+
+    # ---- cases ----
+
+    async def case_add(self, guild_id, user_id, moderator_id, action, reason):
+        import time as _t
+        cur = await self.conn.execute(
+            "SELECT COALESCE(MAX(case_no), 0) + 1 AS n FROM mod_cases WHERE guild_id = ?",
+            (guild_id,),
+        )
+        n = (await cur.fetchone())["n"]
+        await self.conn.execute(
+            "INSERT INTO mod_cases (guild_id, case_no, user_id, moderator_id, action, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (guild_id, n, user_id, moderator_id, action, reason, int(_t.time())),
+        )
+        await self.conn.commit()
+        return n
+
+    async def case_get(self, guild_id, case_no):
+        cur = await self.conn.execute(
+            "SELECT * FROM mod_cases WHERE guild_id = ? AND case_no = ?", (guild_id, case_no)
+        )
+        return await cur.fetchone()
+
+    async def case_update_reason(self, guild_id, case_no, reason):
+        await self.conn.execute(
+            "UPDATE mod_cases SET reason = ? WHERE guild_id = ? AND case_no = ?",
+            (reason, guild_id, case_no),
+        )
+        await self.conn.commit()
+
+    async def case_remove(self, guild_id, case_no):
+        await self.conn.execute("DELETE FROM mod_cases WHERE guild_id = ? AND case_no = ?", (guild_id, case_no))
+        await self.conn.execute("DELETE FROM case_proof WHERE guild_id = ? AND case_no = ?", (guild_id, case_no))
+        await self.conn.commit()
+
+    async def case_reset(self, guild_id):
+        await self.conn.execute("DELETE FROM mod_cases WHERE guild_id = ?", (guild_id,))
+        await self.conn.execute("DELETE FROM case_proof WHERE guild_id = ?", (guild_id,))
+        await self.conn.commit()
+
+    async def cases_for_user(self, guild_id, user_id, limit=50):
+        cur = await self.conn.execute(
+            "SELECT * FROM mod_cases WHERE guild_id = ? AND user_id = ? ORDER BY case_no DESC LIMIT ?",
+            (guild_id, user_id, limit),
+        )
+        return await cur.fetchall()
+
+    async def cases_by_mod(self, guild_id, moderator_id, limit=50):
+        cur = await self.conn.execute(
+            "SELECT * FROM mod_cases WHERE guild_id = ? AND moderator_id = ? ORDER BY case_no DESC LIMIT ?",
+            (guild_id, moderator_id, limit),
+        )
+        return await cur.fetchall()
+
+    async def case_last(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT * FROM mod_cases WHERE guild_id = ? ORDER BY case_no DESC LIMIT 1", (guild_id,)
+        )
+        return await cur.fetchone()
+
+    async def proof_add(self, guild_id, case_no, url):
+        await self.conn.execute(
+            "INSERT INTO case_proof (guild_id, case_no, url) VALUES (?, ?, ?)", (guild_id, case_no, url)
+        )
+        await self.conn.commit()
+
+    async def proof_list(self, guild_id, case_no):
+        cur = await self.conn.execute(
+            "SELECT id, url FROM case_proof WHERE guild_id = ? AND case_no = ? ORDER BY id",
+            (guild_id, case_no),
+        )
+        return await cur.fetchall()
+
+    async def proof_remove(self, guild_id, case_no, index):
+        rows = await self.proof_list(guild_id, case_no)
+        if index < 1 or index > len(rows):
+            return False
+        await self.conn.execute("DELETE FROM case_proof WHERE id = ?", (rows[index - 1]["id"],))
+        await self.conn.commit()
+        return True
+
+    # ---- warn punishments ----
+
+    async def warn_punish_set(self, guild_id, count, action, minutes=0):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO warn_punish (guild_id, count, action, minutes) VALUES (?, ?, ?, ?)",
+            (guild_id, count, action, minutes),
+        )
+        await self.conn.commit()
+
+    async def warn_punish_remove(self, guild_id, count):
+        await self.conn.execute("DELETE FROM warn_punish WHERE guild_id = ? AND count = ?", (guild_id, count))
+        await self.conn.commit()
+
+    async def warn_punish_list(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT * FROM warn_punish WHERE guild_id = ? ORDER BY count", (guild_id,)
+        )
+        return await cur.fetchall()
+
+    async def count_warnings(self, guild_id, user_id):
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS n FROM warnings WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        return (await cur.fetchone())["n"]
+
+    # ---- role backups ----
+
+    async def role_backup_save(self, guild_id, user_id, role_ids_json):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO role_backups (guild_id, user_id, role_ids) VALUES (?, ?, ?)",
+            (guild_id, user_id, role_ids_json),
+        )
+        await self.conn.commit()
+
+    async def role_backup_get(self, guild_id, user_id):
+        cur = await self.conn.execute(
+            "SELECT role_ids FROM role_backups WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        r = await cur.fetchone()
+        return r["role_ids"] if r else None
+
+    # ---- tickets extras ----
+
+    async def ticket_by_channel(self, channel_id):
+        cur = await self.conn.execute("SELECT * FROM tickets WHERE channel_id = ?", (channel_id,))
+        return await cur.fetchone()
+
+    async def ticket_update(self, channel_id, **fields):
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        await self.conn.execute(
+            f"UPDATE tickets SET {cols} WHERE channel_id = ?", list(fields.values()) + [channel_id]
+        )
+        await self.conn.commit()
+
+    async def ticket_list(self, guild_id, status="open"):
+        cur = await self.conn.execute(
+            "SELECT * FROM tickets WHERE guild_id = ? AND status = ? ORDER BY id DESC LIMIT 50",
+            (guild_id, status),
+        )
+        return await cur.fetchall()
+
+    async def ticket_stats(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT status, COUNT(*) AS n FROM tickets WHERE guild_id = ? GROUP BY status", (guild_id,)
+        )
+        return {r["status"]: r["n"] for r in await cur.fetchall()}
+
+    async def ticket_bl_add(self, guild_id, user_id):
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO ticket_blacklist (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id)
+        )
+        await self.conn.commit()
+
+    async def ticket_bl_remove(self, guild_id, user_id):
+        await self.conn.execute(
+            "DELETE FROM ticket_blacklist WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        await self.conn.commit()
+
+    async def ticket_bl_list(self, guild_id):
+        cur = await self.conn.execute("SELECT user_id FROM ticket_blacklist WHERE guild_id = ?", (guild_id,))
+        return [r["user_id"] for r in await cur.fetchall()]
+
+    async def ticket_staff_add(self, guild_id, role_id):
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO ticket_staff (guild_id, role_id) VALUES (?, ?)", (guild_id, role_id)
+        )
+        await self.conn.commit()
+
+    async def ticket_staff_remove(self, guild_id, role_id):
+        await self.conn.execute(
+            "DELETE FROM ticket_staff WHERE guild_id = ? AND role_id = ?", (guild_id, role_id)
+        )
+        await self.conn.commit()
+
+    async def ticket_staff_list(self, guild_id):
+        cur = await self.conn.execute("SELECT role_id FROM ticket_staff WHERE guild_id = ?", (guild_id,))
+        return [r["role_id"] for r in await cur.fetchall()]
+
+    # ---- feeds ----
+
+    async def feed_add(self, guild_id, channel_id, kind, url):
+        cur = await self.conn.execute(
+            "INSERT OR IGNORE INTO feeds (guild_id, channel_id, kind, url) VALUES (?, ?, ?, ?)",
+            (guild_id, channel_id, kind, url),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def feed_remove(self, guild_id, feed_id):
+        cur = await self.conn.execute("DELETE FROM feeds WHERE guild_id = ? AND id = ?", (guild_id, feed_id))
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def feed_list(self, guild_id=None):
+        if guild_id is None:
+            cur = await self.conn.execute("SELECT * FROM feeds")
+        else:
+            cur = await self.conn.execute("SELECT * FROM feeds WHERE guild_id = ?", (guild_id,))
+        return await cur.fetchall()
+
+    async def feed_set_last(self, feed_id, last_id):
+        await self.conn.execute("UPDATE feeds SET last_id = ? WHERE id = ?", (last_id, feed_id))
+        await self.conn.commit()
 
     # ============================================================
     # FILTER

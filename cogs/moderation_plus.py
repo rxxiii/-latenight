@@ -8,7 +8,6 @@ Records:  auditlog, roleaudit, hbanlist, hbclear, untimeoutall
 Server:   tag add|del|list|<name>, emoji add|remove|info, setme
 """
 
-import datetime
 import re
 
 import aiohttp

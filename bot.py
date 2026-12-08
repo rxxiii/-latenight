@@ -277,6 +277,8 @@ class BleedClone(commands.Bot):
             "cogs.server_tools",
             "cogs.autorole",
             "cogs.levels",
+            "cogs.moderation_cases",
+            "cogs.extras",
             "cogs.help",
         )
 
