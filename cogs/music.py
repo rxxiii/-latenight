@@ -84,6 +84,8 @@ class Track:
         self.stream_url = stream_url
         self.requester = requester
         self.note: str | None = None  # one-off message to show when this track starts
+        self.http_headers: dict = {}  # headers yt-dlp says the stream needs
+        self.force_soundcloud = False  # YouTube stream was refused (403): use SoundCloud
 
 
 class GuildMusicState:
@@ -386,6 +388,8 @@ class Music(commands.Cog):
     async def _refresh_stream_url(self, track: "Track") -> str:
         """Stream URLs expire, so resolve a fresh one right before playback."""
         try:
+            if track.force_soundcloud and "soundcloud.com" not in (track.url or ""):
+                raise YouTubeBlocked("stream refused")
             info = await self._extract(track.url or f"ytsearch1:{track.title}")
         except YouTubeBlocked:
             if "soundcloud.com" in (track.url or ""):
@@ -399,11 +403,13 @@ class Music(commands.Cog):
                 raise RuntimeError("YouTube is blocking this host and I couldn't find the song on SoundCloud either.")
             track.url = info.get("webpage_url") or track.url
             track.note = f"ℹ️ YouTube is blocking this host, so **{track.title}** is playing from SoundCloud."
+            track.http_headers = info.get("http_headers") or {}
             return info["url"]
         if info and "entries" in info:
             info = next((entry for entry in (info["entries"] or []) if entry), None)
         if not info or not info.get("url"):
             raise RuntimeError("YouTube did not return a playable audio stream.")
+        track.http_headers = info.get("http_headers") or {}
         return info["url"]
 
     # ---------- playback ----------
@@ -444,16 +450,6 @@ class Music(commands.Cog):
                     if state.voice_client is None or not state.voice_client.is_connected():
                         return
 
-    async def _verify_playback(self, guild: discord.Guild, generation: int):
-        """If audio never starts (ffmpeg crash, dead stream), say so instead of staying silent."""
-        await asyncio.sleep(6)
-        state = self.get_state(guild.id)
-        vc = state.voice_client
-        if generation != state.generation or state.current is None or vc is None:
-            return
-        if not (vc.is_playing() or vc.is_paused()):
-            await self._notify(state, f"⚠️ **{state.current.title}** didn't start playing (the audio stream failed).")
-
     async def _start_playing(self, guild: discord.Guild, track: "Track", seek: float = 0.0):
         state = self.get_state(guild.id)
         vc = state.voice_client
@@ -471,6 +467,10 @@ class Music(commands.Cog):
         before_options = FFMPEG_OPTIONS["before_options"]
         if seek > 0:
             before_options = f"-ss {seek:.2f} " + before_options
+
+        if track.http_headers:
+            hdrs = "".join(f"{k}: {v}\r\n" for k, v in track.http_headers.items() if "\n" not in str(v))
+            before_options = f'-headers "{hdrs}" ' + before_options
 
         options = "-vn -b:a 192k"
         if state.eq_filter:
@@ -493,6 +493,13 @@ class Music(commands.Cog):
                 # We stopped this source on purpose (EQ change / disconnect) —
                 # don't advance the queue.
                 return
+            if time.time() - state.segment_start_time < 5 and seek == 0 and not track.force_soundcloud:
+                # Died right after starting (e.g. YouTube answered the stream with 403):
+                # retry the same song once from SoundCloud instead of going silent.
+                track.force_soundcloud = True
+                state.queue.insert(0, track)
+                state.current = None
+                print(f"[music] stream died instantly for {track.title!r}; retrying via SoundCloud")
             fut = asyncio.run_coroutine_threadsafe(self._play_next(guild), self.bot.loop)
             fut.add_done_callback(
                 lambda f: f.exception() and print(f"[music] failed to advance queue: {f.exception()}")
@@ -505,7 +512,6 @@ class Music(commands.Cog):
         vc.play(source, after=after_playing)
         if seek <= 0:
             await self._notify(state, f"▶️ Now playing **{track.title}**")
-        asyncio.create_task(self._verify_playback(guild, generation))
 
         # The encoder only exists once playback has started. Raise its bitrate for
         # better quality, capped to what the voice channel allows.
