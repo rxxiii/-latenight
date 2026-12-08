@@ -259,7 +259,7 @@ class ModerationExtended(commands.Cog):
             "If they're unbanned another way, I'll ban them again. Use `hardban remove <id>` to lift it."
         )
 
-    @commands.hybrid_group(name="hardban", aliases=["hban"], invoke_without_command=True, description="Permanently ban a user by ID — can't be lifted with a normal /unban.")
+    @commands.hybrid_group(name="hardban", aliases=["hban", "hb"], invoke_without_command=True, description="Permanently ban a user by ID — can't be lifted with a normal /unban.")
     @commands.has_permissions(administrator=True)
     @commands.bot_has_permissions(ban_members=True)
     @commands.guild_only()
