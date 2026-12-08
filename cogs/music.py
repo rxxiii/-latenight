@@ -577,7 +577,32 @@ class Music(commands.Cog):
         elif vc.channel != channel:
             await vc.move_to(channel)
         self.get_state(ctx.guild.id).voice_client = vc
+
+        # Discord voice is end-to-end encrypted (DAVE). Audio sent before the encryption
+        # session is ready is dropped by every client, so wait for it. If it never becomes
+        # ready, reconnect once to renegotiate.
+        if not await self._wait_dave_ready(vc):
+            _log.warning("[music] DAVE encryption not ready after join; reconnecting once")
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                pass
+            vc = await channel.connect(self_deaf=True)
+            self.get_state(ctx.guild.id).voice_client = vc
+            if not await self._wait_dave_ready(vc, timeout=12.0):
+                _log.warning("[music] DAVE encryption still not ready; audio may be silent")
         return vc
+
+    async def _wait_dave_ready(self, vc: discord.VoiceClient, timeout: float = 8.0) -> bool:
+        conn = getattr(vc, "_connection", None)
+        if conn is None or not hasattr(conn, "can_encrypt"):
+            return True  # can't tell; don't block playback
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if conn.can_encrypt:
+                return True
+            await asyncio.sleep(0.25)
+        return bool(conn.can_encrypt)
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
