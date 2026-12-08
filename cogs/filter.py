@@ -1,6 +1,8 @@
 import datetime
 import os
+import json
 import re
+from typing import Optional
 import time
 import unicodedata
 import urllib.parse
@@ -278,6 +280,119 @@ IMAGE_OCR_TIMEOUT = 12
 
 
 
+# ---------------------------------------------------------------------
+# Extra filter modules (stored as JSON in filter_config.mods)
+# module -> (default threshold, threshold meaning, default action, description)
+# ---------------------------------------------------------------------
+SPOILER_PATTERN = re.compile(r"\|\|.+?\|\|", re.S)
+LINK_PATTERN = re.compile(r"(?:https?://|www\.)\S+", re.I)
+EXTRA_MODULES = {
+    "links": (0, "links allowed (0 = none)", "delete", "configure the links filter module"),
+    "caps": (70, "max % capitals", "delete", "configure the caps filter module"),
+    "crosspost": (3, "channels the same message may appear in", "delete", "configure the crosspost filter module"),
+    "massmention": (5, "mentions per message", "delete+timeout", "configure the mass mention filter module"),
+    "emoji": (10, "emojis per message", "delete", "configure the emoji filter module"),
+    "spoilers": (3, "spoiler tags per message", "delete", "configure the spoilers filter module"),
+    "newlines": (10, "line breaks per message", "delete", "configure the newlines filter module"),
+}
+CORE_MODULES = ("invites", "spam", "nsfw")
+ALL_MODULES = tuple(EXTRA_MODULES) + CORE_MODULES
+MODULE_ORDER = {"links": 4, "invites": 5, "caps": 6, "spam": 7, "crosspost": 8, "massmention": 9,
+                "emoji": 10, "spoilers": 11, "newlines": 12, "nsfw": 13}
+
+
+def load_mods(config) -> dict:
+    try:
+        return json.loads(config["mods"] or "{}")
+    except (ValueError, TypeError, KeyError, IndexError):
+        return {}
+
+
+def mod_settings(config, name: str) -> dict:
+    d = EXTRA_MODULES[name]
+    out = {"on": 0, "threshold": d[0], "action": d[2]}
+    out.update(load_mods(config).get(name, {}))
+    return out
+
+
+class ModuleSelect(discord.ui.Select):
+    def __init__(self, dash: "FilterDashboard", options):
+        self.dash = dash
+        super().__init__(placeholder="Choose a filter module…", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        self.dash.selected = self.values[0]
+        await interaction.response.edit_message(embed=await self.dash.embed(), view=self.dash)
+
+
+class FilterDashboard(discord.ui.View):
+    """Interactive dashboard: pick a module, then toggle it."""
+
+    def __init__(self, cog: "Filter", author_id: int, guild_id: int):
+        super().__init__(timeout=180)
+        self.cog, self.author_id, self.guild_id = cog, author_id, guild_id
+        self.selected: Optional[str] = None
+        self.message: Optional[discord.Message] = None
+        self.add_item(ModuleSelect(self, [discord.SelectOption(label=m, value=m) for m in ALL_MODULES]))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("This dashboard isn't yours.", ephemeral=True)
+            return False
+        return True
+
+    async def embed(self) -> discord.Embed:
+        embed = discord.Embed(title="Filter dashboard", color=discord.Color.blurple())
+        states = await self.cog.module_states(self.guild_id)
+        embed.description = "\n".join(f"{'✅' if on else '❌'} **{m}**" for m, on in states.items())
+        if self.selected:
+            embed.add_field(name=f"Selected: {self.selected}", value=await self.cog.describe_module(self.guild_id, self.selected), inline=False)
+            embed.set_footer(text=f"Change values with: filter {self.selected} <on|off> [threshold] [action]")
+        else:
+            embed.set_footer(text="Pick a module below to enable, disable or inspect it.")
+        return embed
+
+    async def _flip(self, interaction: discord.Interaction, on: bool):
+        if not self.selected:
+            return await interaction.response.send_message("Pick a module first.", ephemeral=True)
+        await self.cog.set_module_state(self.guild_id, self.selected, on)
+        await interaction.response.edit_message(embed=await self.embed(), view=self)
+
+    @discord.ui.button(label="Enable", style=discord.ButtonStyle.success)
+    async def enable_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._flip(interaction, True)
+
+    @discord.ui.button(label="Disable", style=discord.ButtonStyle.danger)
+    async def disable_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._flip(interaction, False)
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
+def _module_command(name: str):
+    """A cog command registered under a private name; Filter.cog_load re-parents it
+    as `filter <name>` (prefix-only) so it can't clash with top-level commands."""
+    async def callback(self, ctx: commands.Context, state: Optional[str] = None,
+                       threshold: Optional[int] = None, *, action: Optional[str] = None):
+        await self.configure_module(ctx, name, state, threshold, action)
+
+    callback.__qualname__ = f"Filter.mod_{name}"  # discord.py must see this as a method
+    callback = commands.has_permissions(manage_guild=True)(callback)
+    desc = EXTRA_MODULES[name][3] if name in EXTRA_MODULES else "configure the nsfw media filter module"
+    return commands.command(
+        name=f"__mod_{name}", hidden=True, description=desc,
+        extras={"order": MODULE_ORDER[name], "perms": "Manage Server",
+                "example": f"filter {name} on" + ("" if name == "nsfw" else " 5 delete+warn")},
+    )(callback)
+
+
 class Filter(commands.Cog):
     """Word filter, invite link filter, and multi-layer spam detection.
     Checks new messages, edited messages, and supports a manual backfill
@@ -289,10 +404,169 @@ class Filter(commands.Cog):
         self.message_times: dict[tuple[int, int], deque] = defaultdict(deque)
         # (guild_id, user_id) -> deque of (timestamp, normalized_content), for duplicate detection
         self.recent_contents: dict[tuple[int, int], deque] = defaultdict(deque)
+        self.crossposts: dict[tuple[int, int], deque] = defaultdict(deque)
         self.auto_scan.start()
 
+    MODULE_COMMANDS = tuple(EXTRA_MODULES) + ("nsfw",)
+
+    def attach_modules(self):
+        # Module commands are prefix-only subcommands of `filter` (keeps us under
+        # Discord's 25-subcommand slash limit and avoids clashing with top-level
+        # commands such as `emoji`).
+        self._module_cmds = {}
+        for cmd in self.get_commands():
+            if cmd.name.startswith("__mod_"):
+                name = cmd.name[len("__mod_"):]
+                self.bot.remove_command(cmd.name)
+                cmd.name = name
+                cmd.hidden = False
+                commands.Group.add_command(self.filter_group, cmd)
+                self._module_cmds[name] = cmd
+
     def cog_unload(self):
+        for name, cmd in getattr(self, "_module_cmds", {}).items():
+            commands.Group.remove_command(self.filter_group, name)
+            cmd.name = f"__mod_{name}"
         self.auto_scan.cancel()
+
+    m_links = _module_command("links")
+    m_caps = _module_command("caps")
+    m_crosspost = _module_command("crosspost")
+    m_massmention = _module_command("massmention")
+    m_emoji = _module_command("emoji")
+    m_spoilers = _module_command("spoilers")
+    m_newlines = _module_command("newlines")
+    m_nsfw = _module_command("nsfw")
+
+    # ---------- extra module helpers ----------
+
+    async def module_states(self, guild_id: int) -> dict:
+        config = await db.get_filter_config(guild_id)
+        gc = await db.get_guild_config(guild_id)
+        out = {}
+        for m in ALL_MODULES:
+            if m in EXTRA_MODULES:
+                out[m] = bool(mod_settings(config, m)["on"])
+            elif m == "nsfw":
+                out[m] = bool(gc["content_filter_enabled"])
+            else:
+                out[m] = bool(config[m])
+        return out
+
+    async def set_module_state(self, guild_id: int, module: str, on: bool):
+        if module in EXTRA_MODULES:
+            await self._save_module(guild_id, module, on=int(on))
+        elif module == "nsfw":
+            await db.set_guild_config(guild_id, content_filter_enabled=int(on))
+        elif module in ("invites", "spam"):
+            await db.set_filter_config(guild_id, **{module: int(on)})
+        else:
+            raise KeyError(module)
+
+    async def _save_module(self, guild_id: int, module: str, **changes):
+        config = await db.get_filter_config(guild_id)
+        mods = load_mods(config)
+        cur = mod_settings(config, module)
+        cur.update(changes)
+        mods[module] = cur
+        await db.set_filter_config(guild_id, mods=json.dumps(mods))
+
+    async def describe_module(self, guild_id: int, module: str) -> str:
+        config = await db.get_filter_config(guild_id)
+        if module in EXTRA_MODULES:
+            m = mod_settings(config, module)
+            return (f"{'✅ on' if m['on'] else '❌ off'}\nThreshold: **{m['threshold']}** ({EXTRA_MODULES[module][1]})\n"
+                    f"Action: `{describe_actions(m['action'])}`")
+        if module == "nsfw":
+            gc = await db.get_guild_config(guild_id)
+            return f"{'✅ on' if gc['content_filter_enabled'] else '❌ off'}\nAction: `{gc['content_filter_action'] or 'delete'}` (see `contentfilter` commands for log/action)"
+        if module == "invites":
+            return f"{'✅ on' if config['invites'] else '❌ off'}\nAction: `{describe_actions(self._cfg(config, 'invite_action', 'timeout'))}`"
+        return f"{'✅ on' if config['spam'] else '❌ off'}\nAction: `{describe_actions(self._cfg(config, 'spam_action', 'warn'))}`"
+
+    async def _toggle_module(self, ctx: commands.Context, module: str, on: bool):
+        module = module.lower()
+        if module not in ALL_MODULES:
+            return await ctx.send("Module must be one of: " + ", ".join(f"`{m}`" for m in ALL_MODULES))
+        await self.set_module_state(ctx.guild.id, module, on)
+        await ctx.send(f"Filter module **{module}**: **{'enabled' if on else 'disabled'}**.")
+
+    async def configure_module(self, ctx: commands.Context, module: str, state: Optional[str],
+                               threshold: Optional[int], action: Optional[str]):
+        if state is None:
+            return await ctx.send(await self.describe_module(ctx.guild.id, module))
+        on = self._parse_bool(state)
+        if on is None:
+            return await ctx.send("Use `on` or `off`.")
+        changes = {"on": int(on)}
+        if module in EXTRA_MODULES:
+            if threshold is not None:
+                changes["threshold"] = max(0, min(threshold, 1000))
+            if action:
+                tokens = [p for p in re.split(r"[,+&/\s]+", action.lower()) if p]
+                bad = [t for t in tokens if t not in FILTER_ACTIONS]
+                if bad or not tokens or ("kick" in tokens and "ban" in tokens):
+                    return await ctx.send("Action: any of " + ", ".join(f"`{a}`" for a in FILTER_ACTIONS) + " joined with `+` (not both kick and ban).")
+                changes["action"] = "+".join(dict.fromkeys(tokens))
+            await self._save_module(ctx.guild.id, module, **changes)
+        else:
+            await self.set_module_state(ctx.guild.id, module, on)
+        await ctx.send(f"**{module}** filter: **{'on' if on else 'off'}**\n" + await self.describe_module(ctx.guild.id, module))
+
+    async def _log_hit(self, message: discord.Message, reason: str):
+        config = await db.get_filter_config(message.guild.id)
+        if not config["log_channel_id"]:
+            return
+        ch = message.guild.get_channel(config["log_channel_id"])
+        if ch:
+            embed = discord.Embed(title="Filter hit", description=f"{message.author.mention} in {message.channel.mention}: **{reason}**", color=discord.Color.orange())
+            if message.content:
+                embed.add_field(name="Message", value=message.content[:1000], inline=False)
+            try:
+                await ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                pass
+
+    async def _check_modules(self, message: discord.Message, config) -> bool:
+        """Evaluate the extra modules. Returns True if the message was actioned."""
+        if not load_mods(config):
+            return False
+        minutes = self._cfg(config, "timeout_minutes", 5)
+        content = message.content or ""
+        for name in EXTRA_MODULES:
+            m = mod_settings(config, name)
+            if not m["on"]:
+                continue
+            t = int(m["threshold"])
+            reason = None
+            if name == "links" and len(LINK_PATTERN.findall(content)) > t:
+                reason = "posting links"
+            elif name == "caps" and content:
+                letters = [c for c in content if c.isalpha()]
+                if len(letters) >= CAPS_MIN_LETTERS and sum(c.isupper() for c in letters) * 100 / len(letters) > t:
+                    reason = "excessive caps"
+            elif name == "massmention" and len(message.mentions) + len(message.role_mentions) >= max(t, 1):
+                reason = "mass mentions"
+            elif name == "emoji" and len(EMOJI_PATTERN.findall(content)) > t:
+                reason = "too many emojis"
+            elif name == "spoilers" and len(SPOILER_PATTERN.findall(content)) > t:
+                reason = "too many spoilers"
+            elif name == "newlines" and content.count("\n") > t:
+                reason = "too many line breaks"
+            elif name == "crosspost" and content.strip():
+                key = (message.guild.id, message.author.id)
+                now = time.time()
+                norm = normalize_for_duplicate_check(content)
+                q = self.crossposts[key]
+                q.append((now, norm, message.channel.id))
+                while q and now - q[0][0] > 60:
+                    q.popleft()
+                if len({ch for _, n, ch in q if n == norm}) >= max(t, 2):
+                    reason = "crossposting the same message"
+            if reason:
+                await self._apply_action(message, reason, m["action"], minutes)
+                return True
+        return False
 
     # ---------- config helpers ----------
 
@@ -312,6 +586,8 @@ class Filter(commands.Cog):
 
     async def _is_exempt(self, message: discord.Message) -> bool:
         channels, roles = await db.get_filter_exempt(message.guild.id)
+        if message.author.id in await db.get_filter_exempt_users(message.guild.id):
+            return True
         if not channels and not roles:
             return False
         channel = message.channel
@@ -331,15 +607,15 @@ class Filter(commands.Cog):
             return False
         return None
 
-    @commands.hybrid_group(name="filter", invoke_without_command=True)
+    @commands.hybrid_group(name="filter", aliases=["automodfilter"], invoke_without_command=True, description="Word, link, spam and other message filters.")
     @commands.has_permissions(manage_guild=True)
     @commands.guild_only()
     async def filter_group(self, ctx: commands.Context):
-        await ctx.invoke(self.filter_list)
+        await ctx.send_help(ctx.command)
 
-    @filter_group.command(name="list", aliases=["settings"], description="Show this server's filter settings and blocked words.")
+    @filter_group.command(name="config", aliases=["settings"], description="view all filter settings and punishments", extras={"order": 19, "example": "filter config", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
-    async def filter_list(self, ctx: commands.Context):
+    async def filter_config_cmd(self, ctx: commands.Context):
         config = await db.get_filter_config(ctx.guild.id)
         guild_words = await db.get_guild_filter_words(ctx.guild.id)
         global_words = await db.get_global_filter_words()
@@ -347,6 +623,8 @@ class Filter(commands.Cog):
         c = lambda k, d: self._cfg(config, k, d)
 
         embed = discord.Embed(title="Filter Settings", color=discord.Color.blurple())
+        states = await self.module_states(ctx.guild.id)
+        embed.add_field(name="Modules", value=" · ".join(f"{'✅' if on else '❌'} {m}" for m, on in states.items()), inline=False)
         embed.add_field(name="Spam filter", value="✅" if config["spam"] else "❌")
         embed.add_field(name="Invite filter", value="✅" if config["invites"] else "❌")
         embed.add_field(name="Word matching", value=f"`{c('match_mode', 'aggressive')}`")
@@ -394,7 +672,7 @@ class Filter(commands.Cog):
 
     # ----- per-server blocked words -----
 
-    @filter_group.group(name="words", invoke_without_command=True, description="Manage this server's own blocked words.")
+    @filter_group.group(name="words", invoke_without_command=True, description="configure the words filter module or add filtered words", extras={"order": 3, "example": "filter words add badword", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def filter_words(self, ctx: commands.Context):
         words = await db.get_guild_filter_words(ctx.guild.id)
@@ -425,10 +703,10 @@ class Filter(commands.Cog):
 
     # ----- bot-wide blocked words (owner only) -----
 
-    @filter_group.command(name="add", description="[Bot owner] Add word(s) to the GLOBAL blocked list — applies to every server.")
+    @filter_group.command(name="gadd", hidden=True, description="[Bot owner] Add word(s) to the GLOBAL blocked list — applies to every server.")
     @commands.is_owner()
     @app_commands.describe(words="Word(s) to block — separate multiple with commas or new lines")
-    async def filter_add(self, ctx: commands.Context, *, words: str):
+    async def filter_gadd(self, ctx: commands.Context, *, words: str):
         word_list = [w.strip() for w in re.split(r"[,\n]", words) if w.strip()]
         if not word_list:
             return await ctx.send("No valid words provided.")
@@ -436,10 +714,10 @@ class Filter(commands.Cog):
             await db.add_global_filter_word(word)
         await ctx.send(f"Added {len(word_list)} word(s) to the global blocked word list (applies everywhere).")
 
-    @filter_group.command(name="remove", description="[Bot owner] Remove word(s) from the GLOBAL blocked list.")
+    @filter_group.command(name="gremove", hidden=True, description="[Bot owner] Remove word(s) from the GLOBAL blocked list.")
     @commands.is_owner()
     @app_commands.describe(words="Word(s) to unblock — separate multiple with commas or new lines")
-    async def filter_remove(self, ctx: commands.Context, *, words: str):
+    async def filter_gremove(self, ctx: commands.Context, *, words: str):
         word_list = [w.strip() for w in re.split(r"[,\n]", words) if w.strip()]
         if not word_list:
             return await ctx.send("No valid words provided.")
@@ -447,9 +725,102 @@ class Filter(commands.Cog):
             await db.remove_global_filter_word(word)
         await ctx.send(f"Removed {len(word_list)} word(s) from the global blocked word list.")
 
+
+    # ----- stain-style commands: add / remove / list / reset / log / ignore / enable / disable / edit -----
+
+    @filter_group.command(name="add", description="add words to the filter list or configure the words filter", extras={"order": 2, "example": "filter add badword, other word", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(words="Word(s) or phrases to block, separated by commas or new lines")
+    async def filter_add_words(self, ctx: commands.Context, *, words: str):
+        word_list = [w.strip() for w in re.split(r"[,\n]", words) if w.strip()]
+        if not word_list:
+            return await ctx.send("No valid words provided.")
+        for word in word_list:
+            await db.add_guild_filter_word(ctx.guild.id, word)
+        await ctx.send(f"Added {len(word_list)} word(s) to this server's filter.")
+
+    @filter_group.command(name="remove", description="remove words from the filter list", extras={"order": 16, "example": "filter remove badword", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(words="Word(s) to unblock, separated by commas or new lines")
+    async def filter_remove_words(self, ctx: commands.Context, *, words: str):
+        removed = 0
+        for word in [w.strip() for w in re.split(r"[,\n]", words) if w.strip()]:
+            removed += await db.remove_guild_filter_word(ctx.guild.id, word)
+        await ctx.send(f"Removed {removed} word(s) from this server's filter.")
+
+    @filter_group.command(name="list", description="view all filtered words", extras={"order": 17, "example": "filter list", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def filter_list_words(self, ctx: commands.Context):
+        words = await db.get_guild_filter_words(ctx.guild.id)
+        global_n = len(await db.get_global_filter_words())
+        embed = discord.Embed(
+            title=f"Filtered words ({len(words)})",
+            description=(", ".join(f"`{w}`" for w in sorted(words))[:3900] or "No words yet. Add some with `filter add`."),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text=f"{global_n} additional global word(s) set by the bot owner (not shown)")
+        await ctx.send(embed=embed)
+
+    @filter_group.command(name="reset", description="remove all filtered words at once", extras={"order": 18, "example": "filter reset", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def filter_reset_words(self, ctx: commands.Context):
+        n = await db.clear_guild_filter_words(ctx.guild.id)
+        await ctx.send(f"🗑️ Removed **{n}** filtered word(s).")
+
+    @filter_group.command(name="log", description="set or remove the filter log channel", extras={"order": 20, "example": "filter log #logs", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(channel="Log channel (omit to remove)")
+    async def filter_log(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
+        await db.set_filter_config(ctx.guild.id, log_channel_id=channel.id if channel else None)
+        await ctx.send(f"Filter logs → {channel.mention}." if channel else "Filter logging removed.")
+
+    @filter_group.command(name="ignore", description="ignore a channel, role, or user from the filters", extras={"order": 21, "example": "filter ignore #staff", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(channel="Channel to ignore", role="Role to ignore", user="User to ignore")
+    async def filter_ignore(self, ctx: commands.Context, channel: Optional[discord.abc.GuildChannel] = None,
+                            role: Optional[discord.Role] = None, user: Optional[discord.Member] = None):
+        targets = [("channel", channel), ("role", role), ("user", user)]
+        picked = [(k, t) for k, t in targets if t is not None]
+        if not picked:
+            return await ctx.send("Give a channel, role or user to ignore (run again to un-ignore).")
+        lines = []
+        for kind, target in picked:
+            now = await db.toggle_filter_exempt(ctx.guild.id, kind, target.id)
+            lines.append(f"{target.mention} is now {'ignored' if now else 'filtered again'}.")
+        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+
+    @filter_group.command(name="ignored", description="view all channels, roles, and users ignored by the filters", extras={"order": 22, "example": "filter ignored", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def filter_ignored(self, ctx: commands.Context):
+        channels, roles = await db.get_filter_exempt(ctx.guild.id)
+        users = await db.get_filter_exempt_users(ctx.guild.id)
+        embed = discord.Embed(title="Ignored by the filters", color=discord.Color.blurple())
+        embed.add_field(name="Channels", value=", ".join(f"<#{i}>" for i in channels) or "none", inline=False)
+        embed.add_field(name="Roles", value=", ".join(f"<@&{i}>" for i in roles) or "none", inline=False)
+        embed.add_field(name="Users", value=", ".join(f"<@{i}>" for i in users) or "none", inline=False)
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    @filter_group.command(name="enable", description="enable a filter module", extras={"order": 14, "example": "filter enable links", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(module="links, invites, caps, spam, crosspost, massmention, emoji, spoilers, newlines or nsfw")
+    async def filter_enable(self, ctx: commands.Context, module: str):
+        await self._toggle_module(ctx, module, True)
+
+    @filter_group.command(name="disable", description="disable a filter module", extras={"order": 15, "example": "filter disable links", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(module="links, invites, caps, spam, crosspost, massmention, emoji, spoilers, newlines or nsfw")
+    async def filter_disable(self, ctx: commands.Context, module: str):
+        await self._toggle_module(ctx, module, False)
+
+    @filter_group.command(name="edit", description="configure filters using the interactive dashboard", extras={"order": 1, "example": "filter edit", "perms": "Manage Server"})
+    @commands.has_permissions(manage_guild=True)
+    async def filter_edit(self, ctx: commands.Context):
+        view = FilterDashboard(self, ctx.author.id, ctx.guild.id)
+        view.message = await ctx.send(embed=await view.embed(), view=view)
+
     # ----- toggles / settings -----
 
-    @filter_group.command(name="invites")
+    @filter_group.command(name="invites", description="configure the invites filter module", extras={"order": 5, "example": "filter invites on", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(state="on or off")
     async def filter_invites(self, ctx: commands.Context, state: str):
@@ -463,7 +834,7 @@ class Filter(commands.Cog):
             f"(action: `{describe_actions(self._cfg(config, 'invite_action', 'timeout'))}` — change with `filter set invite_action`)"
         )
 
-    @filter_group.command(name="spam")
+    @filter_group.command(name="spam", description="configure the spam filter module", extras={"order": 7, "example": "filter spam on", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(state="on or off")
     async def filter_spam(self, ctx: commands.Context, state: str):
@@ -473,7 +844,7 @@ class Filter(commands.Cog):
         await db.set_filter_config(ctx.guild.id, spam=int(value))
         await ctx.send(f"Spam filter: **{'on' if value else 'off'}**")
 
-    @filter_group.command(name="set", description="Change a filter option, e.g. `filter set flood_messages 8`.")
+    @filter_group.command(name="set", hidden=True, description="Change a filter option, e.g. `filter set flood_messages 8`.")
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(option="Which setting to change", value="New value (see `filter set` with no value for help)")
     @app_commands.choices(option=[app_commands.Choice(name=k, value=k) for k in FILTER_OPTIONS])
@@ -532,7 +903,7 @@ class Filter(commands.Cog):
         shown = describe_actions(stored) if kind == "actions" else value.strip()
         await ctx.send(f"✅ `{option}` set to **{shown}**.")
 
-    @filter_group.group(name="exempt", invoke_without_command=True, description="Channels/roles the filter ignores.")
+    @filter_group.group(name="exempt", hidden=True, invoke_without_command=True, description="Channels/roles the filter ignores.")
     @commands.has_permissions(manage_guild=True)
     async def filter_exempt(self, ctx: commands.Context):
         await ctx.send("Use `filter exempt channel <#channel>` or `filter exempt role <@role>` (run again to undo).")
@@ -551,9 +922,9 @@ class Filter(commands.Cog):
         now_exempt = await db.toggle_filter_exempt(ctx.guild.id, "role", role.id)
         await ctx.send(f"{role.mention} is now **{'exempt from' if now_exempt else 'covered by'}** the filter.")
 
-    @filter_group.command(name="reset", description="Reset spam limits and actions to their defaults.")
+    @filter_group.command(name="resetconfig", hidden=True, description="Reset spam limits and actions to their defaults.")
     @commands.has_permissions(manage_guild=True)
-    async def filter_reset(self, ctx: commands.Context):
+    async def filter_resetconfig(self, ctx: commands.Context):
         await db.set_filter_config(
             ctx.guild.id,
             flood_messages=SPAM_MESSAGE_COUNT, flood_seconds=SPAM_WINDOW_SECONDS,
@@ -564,7 +935,7 @@ class Filter(commands.Cog):
         )
         await ctx.send("✅ Filter limits and actions reset to defaults (blocked words and exemptions were kept).")
 
-    @filter_group.command(name="scan", description="Re-check recent messages in this channel against the current filter.")
+    @filter_group.command(name="scan", hidden=True, description="Re-check recent messages in this channel against the current filter.")
     @commands.has_permissions(manage_messages=True)
     @commands.bot_has_permissions(manage_messages=True, moderate_members=True)
     @app_commands.describe(amount="How many recent messages to scan (default 200, max 1000)")
@@ -612,6 +983,7 @@ class Filter(commands.Cog):
         acts = parse_actions(action)
         member = message.author
         done = ["message deleted"]
+        await self._log_hit(message, reason)
 
         try:
             await message.delete()
@@ -849,6 +1221,12 @@ class Filter(commands.Cog):
         if actioned:
             return
 
+        cfg = await db.get_filter_config(message.guild.id)
+        if not (isinstance(message.author, discord.Member) and message.author.guild_permissions.manage_messages) \
+                and not await self._is_exempt(message):
+            if await self._check_modules(message, cfg):
+                return
+
         # Spam detection — independent layers, live-tracking only
         # (doesn't apply to ,filter scan, which works on message content alone).
         config = await db.get_filter_config(message.guild.id)
@@ -917,4 +1295,6 @@ class Filter(commands.Cog):
 
 
 async def setup(bot: commands.Bot):
-    await bot.add_cog(Filter(bot))
+    cog = Filter(bot)
+    await bot.add_cog(cog)
+    cog.attach_modules()

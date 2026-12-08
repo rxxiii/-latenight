@@ -250,6 +250,12 @@ CREATE TABLE IF NOT EXISTS role_backups (
     PRIMARY KEY (guild_id, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS antiraid_words (
+    guild_id INTEGER NOT NULL,
+    word TEXT NOT NULL,
+    PRIMARY KEY (guild_id, word)
+);
+
 CREATE TABLE IF NOT EXISTS antiraid_whitelist (
     guild_id INTEGER,
     user_id INTEGER,
@@ -585,6 +591,16 @@ class Database:
             ("filter_config", "match_mode", "TEXT DEFAULT 'aggressive'"),
             ("filter_config", "use_global_words", "INTEGER DEFAULT 1"),
             ("filter_config", "invite_action", "TEXT DEFAULT 'timeout'"),
+            ("filter_config", "mods", "TEXT DEFAULT '{}'"),
+            ("filter_config", "log_channel_id", "INTEGER"),
+            ("antiraid_config", "massjoin", "INTEGER DEFAULT 1"),
+            ("antiraid_config", "username", "INTEGER DEFAULT 0"),
+            ("antiraid_config", "username_action", "TEXT DEFAULT 'kick'"),
+            ("antiraid_config", "dehoist", "INTEGER DEFAULT 0"),
+            ("antiraid_config", "massmention", "INTEGER DEFAULT 0"),
+            ("antiraid_config", "massmention_limit", "INTEGER DEFAULT 10"),
+            ("antiraid_config", "massmention_action", "TEXT DEFAULT 'ban'"),
+            ("antiraid_config", "unverifiedbot", "INTEGER DEFAULT 0"),
             ("antinuke_config", "channel", "INTEGER DEFAULT 1"),
             ("antinuke_config", "opts", "TEXT DEFAULT '{}'"),
             ("antinuke_config", "permguard", "INTEGER DEFAULT 0"),
@@ -1608,6 +1624,39 @@ class Database:
     async def feed_set_last(self, feed_id, last_id):
         await self.conn.execute("UPDATE feeds SET last_id = ? WHERE id = ?", (last_id, feed_id))
         await self.conn.commit()
+
+
+    # ---- filter extras (batch 4) ----
+
+    async def clear_guild_filter_words(self, guild_id):
+        cur = await self.conn.execute("DELETE FROM guild_filter_words WHERE guild_id = ?", (guild_id,))
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def get_filter_exempt_users(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT target_id FROM filter_exempt WHERE guild_id = ? AND kind = 'user'", (guild_id,)
+        )
+        return {r["target_id"] for r in await cur.fetchall()}
+
+    # ---- antiraid username words ----
+
+    async def antiraid_word_add(self, guild_id, word):
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO antiraid_words (guild_id, word) VALUES (?, ?)", (guild_id, word.lower())
+        )
+        await self.conn.commit()
+
+    async def antiraid_word_remove(self, guild_id, word):
+        cur = await self.conn.execute(
+            "DELETE FROM antiraid_words WHERE guild_id = ? AND word = ?", (guild_id, word.lower())
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def antiraid_words(self, guild_id):
+        cur = await self.conn.execute("SELECT word FROM antiraid_words WHERE guild_id = ?", (guild_id,))
+        return [r["word"] for r in await cur.fetchall()]
 
     # ============================================================
     # FILTER

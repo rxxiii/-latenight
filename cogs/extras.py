@@ -353,6 +353,7 @@ def _rp_command(name: str, template: str, endpoint: str):
             embed.set_footer(text="via nekos.best")
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
+    callback.__qualname__ = f"Roleplay.{name}"  # discord.py must see this as a method
     callback.__doc__ = f"Roleplay: {template.format(a='you', b='someone')}."
     return commands.command(name=name)(callback)
 
