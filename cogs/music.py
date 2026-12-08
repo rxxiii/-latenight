@@ -53,9 +53,15 @@ if _COOKIE_B64:
         with open(_cookie_path, "wb") as _f:
             _f.write(base64.b64decode(_COOKIE_B64, validate=True))
         YDL_OPTS["cookiefile"] = _cookie_path
-    except Exception:
+        _txt = open(_cookie_path, "r", errors="replace").read()
+        _names = {ln.split("\t")[5] for ln in _txt.splitlines() if ln.count("\t") >= 6 and not ln.startswith("#")}
+        print(f"[music] YouTube cookies loaded: {len(_names)} cookies; "
+              f"login cookies present: {bool(_names & {'SID', '__Secure-3PSID', 'LOGIN_INFO'})}")
+    except Exception as _exc:
         # Keep anonymous extraction available if the optional cookie secret is invalid.
-        pass
+        print(f"[music] YOUTUBE_COOKIES_B64 is set but could not be used: {_exc}")
+else:
+    print("[music] No YOUTUBE_COOKIES_B64 set; using anonymous YouTube access.")
 
 FFMPEG_OPTIONS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
