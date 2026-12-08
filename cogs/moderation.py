@@ -44,9 +44,18 @@ def parse_duration(duration: str) -> datetime.timedelta:
     return datetime.timedelta(**{units[unit]: amount})
 
 
+# guild_id -> ids of users/roles protected from moderation (managed by `,immune`; kept
+# in memory so this synchronous check doesn't need a database call).
+IMMUNE: dict[int, set[int]] = {}
+
+
 def hierarchy_ok(ctx: commands.Context, target: discord.Member):
     if target.id == ctx.guild.owner_id:
         return False, "You can't take action on the server owner."
+    immune_ids = IMMUNE.get(ctx.guild.id)
+    if immune_ids and ctx.author.id != ctx.guild.owner_id:
+        if target.id in immune_ids or any(r.id in immune_ids for r in getattr(target, "roles", [])):
+            return False, "That member is immune from moderation actions."
     if ctx.author.id == ctx.guild.owner_id:
         return True, ""
     if target.top_role >= ctx.author.top_role:

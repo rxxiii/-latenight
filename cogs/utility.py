@@ -207,6 +207,112 @@ class Utility(commands.Cog):
         except discord.HTTPException as e:
             await ctx.send(f"Couldn't set that icon: {e}", allowed_mentions=_no_role_pings())
 
+    # ---------- more role tools ----------
+
+    def _role_manageable(self, ctx: commands.Context, role: discord.Role) -> str | None:
+        if role.is_default() or role.managed:
+            return "That role can't be managed (it's @everyone or an integration role)."
+        if role >= ctx.guild.me.top_role:
+            return "That role is higher than or equal to my own top role — I can't manage it."
+        if ctx.author.id != ctx.guild.owner_id and role >= ctx.author.top_role:
+            return "You can't manage a role that's higher than or equal to your own top role."
+        return None
+
+    @role.command(name="add", description="Give a role to a member.")
+    @commands.has_permissions(manage_roles=True)
+    @app_commands.describe(member="Member to give the role to", role="Role to add")
+    async def role_add(self, ctx: commands.Context, member: discord.Member, role: discord.Role):
+        error = self._role_manageable(ctx, role)
+        if error:
+            return await ctx.send(error, allowed_mentions=_no_role_pings())
+        await member.add_roles(role, reason=f"Added by {ctx.author}")
+        await ctx.send(f"➕ Added {role.mention} to {member.mention}.", allowed_mentions=_no_role_pings())
+
+    @role.command(name="remove", description="Take a role from a member.")
+    @commands.has_permissions(manage_roles=True)
+    @app_commands.describe(member="Member to take the role from", role="Role to remove")
+    async def role_remove(self, ctx: commands.Context, member: discord.Member, role: discord.Role):
+        error = self._role_manageable(ctx, role)
+        if error:
+            return await ctx.send(error, allowed_mentions=_no_role_pings())
+        await member.remove_roles(role, reason=f"Removed by {ctx.author}")
+        await ctx.send(f"➖ Removed {role.mention} from {member.mention}.", allowed_mentions=_no_role_pings())
+
+    @role.command(name="delete", description="Delete a role.")
+    @commands.has_permissions(manage_roles=True)
+    async def role_delete(self, ctx: commands.Context, *, role: discord.Role):
+        error = self._role_manageable(ctx, role)
+        if error:
+            return await ctx.send(error, allowed_mentions=_no_role_pings())
+        name = role.name
+        await role.delete(reason=f"Deleted by {ctx.author}")
+        await ctx.send(f"🗑️ Deleted role **{name}**.")
+
+    @role.command(name="color", aliases=["colour"], description="Change a role's color (hex).")
+    @commands.has_permissions(manage_roles=True)
+    @app_commands.describe(role="Role to recolor", color="Hex color, e.g. #ff0000")
+    async def role_color(self, ctx: commands.Context, role: discord.Role, color: str):
+        error = self._role_manageable(ctx, role)
+        if error:
+            return await ctx.send(error, allowed_mentions=_no_role_pings())
+        try:
+            value = discord.Color(int(color.lstrip("#"), 16))
+        except ValueError:
+            return await ctx.send("That doesn't look like a valid hex color, e.g. `#ff0000`.")
+        await role.edit(color=value, reason=f"Recolored by {ctx.author}")
+        await ctx.send(f"🎨 Updated the color of {role.mention}.", allowed_mentions=_no_role_pings())
+
+    @role.command(name="hoist", description="Toggle showing a role separately in the member list.")
+    @commands.has_permissions(manage_roles=True)
+    async def role_hoist(self, ctx: commands.Context, *, role: discord.Role):
+        error = self._role_manageable(ctx, role)
+        if error:
+            return await ctx.send(error, allowed_mentions=_no_role_pings())
+        await role.edit(hoist=not role.hoist, reason=f"Hoist toggled by {ctx.author}")
+        await ctx.send(f"{role.mention} is now {'hoisted' if not role.hoist else 'not hoisted'}.", allowed_mentions=_no_role_pings())
+
+    @role.command(name="mentionable", description="Toggle whether anyone can @mention a role.")
+    @commands.has_permissions(manage_roles=True)
+    async def role_mentionable(self, ctx: commands.Context, *, role: discord.Role):
+        error = self._role_manageable(ctx, role)
+        if error:
+            return await ctx.send(error, allowed_mentions=_no_role_pings())
+        await role.edit(mentionable=not role.mentionable, reason=f"Toggled by {ctx.author}")
+        await ctx.send(f"{role.mention} is now {'mentionable' if not role.mentionable else 'not mentionable'}.", allowed_mentions=_no_role_pings())
+
+    async def _bulk_role(self, ctx: commands.Context, role: discord.Role, members: list[discord.Member]):
+        error = self._role_manageable(ctx, role)
+        if error:
+            return await ctx.send(error, allowed_mentions=_no_role_pings())
+        targets = [m for m in members if role not in m.roles]
+        if not targets:
+            return await ctx.send("Everyone in that group already has the role.")
+        status = await ctx.send(f"Adding {role.mention} to {len(targets)} member(s)…", allowed_mentions=_no_role_pings())
+        done = 0
+        for member in targets:
+            try:
+                await member.add_roles(role, reason=f"Bulk add by {ctx.author}")
+                done += 1
+            except discord.HTTPException:
+                pass
+        await status.edit(content=f"✅ Gave {role.mention} to {done}/{len(targets)} member(s).")
+
+    @role.command(name="all", description="Give a role to every human member.")
+    @commands.has_permissions(administrator=True)
+    async def role_all(self, ctx: commands.Context, *, role: discord.Role):
+        await self._bulk_role(ctx, role, [m for m in ctx.guild.members if not m.bot])
+
+    @role.command(name="bots", description="Give a role to every bot.")
+    @commands.has_permissions(administrator=True)
+    async def role_bots(self, ctx: commands.Context, *, role: discord.Role):
+        await self._bulk_role(ctx, role, [m for m in ctx.guild.members if m.bot])
+
+    @role.command(name="has", description="Give a role to everyone who already has another role.")
+    @commands.has_permissions(administrator=True)
+    @app_commands.describe(has="Members with this role…", give="…get this role")
+    async def role_has(self, ctx: commands.Context, has: discord.Role, give: discord.Role):
+        await self._bulk_role(ctx, give, list(has.members))
+
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(Utility(bot))

@@ -261,6 +261,19 @@ CREATE TABLE IF NOT EXISTS tags (
     PRIMARY KEY (guild_id, name)
 );
 
+CREATE TABLE IF NOT EXISTS immune (
+    guild_id INTEGER NOT NULL,
+    target_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,                   -- 'user' or 'role'
+    PRIMARY KEY (guild_id, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS autothreads (
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, channel_id)
+);
+
 CREATE TABLE IF NOT EXISTS staff_roles (
     guild_id INTEGER,
     role_id INTEGER,
@@ -1534,6 +1547,56 @@ class Database:
         return [r["name"] for r in await cur.fetchall()]
 
     # ============================================================
+    # IMMUNE (protected from moderation) + AUTOTHREAD
+    # ============================================================
+
+    async def add_immune(self, guild_id, target_id, kind):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO immune (guild_id, target_id, kind) VALUES (?, ?, ?)",
+            (guild_id, target_id, kind),
+        )
+        await self.conn.commit()
+
+    async def remove_immune(self, guild_id, target_id):
+        cur = await self.conn.execute(
+            "DELETE FROM immune WHERE guild_id = ? AND target_id = ?", (guild_id, target_id)
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def clear_immune(self, guild_id):
+        await self.conn.execute("DELETE FROM immune WHERE guild_id = ?", (guild_id,))
+        await self.conn.commit()
+
+    async def get_immune(self, guild_id=None):
+        if guild_id is None:
+            cur = await self.conn.execute("SELECT guild_id, target_id, kind FROM immune")
+        else:
+            cur = await self.conn.execute(
+                "SELECT guild_id, target_id, kind FROM immune WHERE guild_id = ?", (guild_id,)
+            )
+        return await cur.fetchall()
+
+    async def toggle_autothread(self, guild_id, channel_id):
+        cur = await self.conn.execute(
+            "DELETE FROM autothreads WHERE guild_id = ? AND channel_id = ?", (guild_id, channel_id)
+        )
+        if cur.rowcount:
+            await self.conn.commit()
+            return False
+        await self.conn.execute(
+            "INSERT INTO autothreads (guild_id, channel_id) VALUES (?, ?)", (guild_id, channel_id)
+        )
+        await self.conn.commit()
+        return True
+
+    async def get_autothreads(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT channel_id FROM autothreads WHERE guild_id = ?", (guild_id,)
+        )
+        return [r["channel_id"] for r in await cur.fetchall()]
+
+    # ============================================================
     # STAFF ROLES
     # ============================================================
 
@@ -2538,6 +2601,8 @@ class Database:
             "guild_filter_words",
             "filter_exempt",
             "autoroles",
+            "immune",
+            "autothreads",
             "level_config",
             "level_roles",
             "tags",

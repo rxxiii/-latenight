@@ -274,6 +274,7 @@ class BleedClone(commands.Bot):
             "cogs.osint",
             "cogs.core",
             "cogs.moderation_plus",
+            "cogs.server_tools",
             "cogs.autorole",
             "cogs.levels",
             "cogs.help",

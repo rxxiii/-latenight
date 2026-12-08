@@ -54,6 +54,7 @@ COG_CATEGORY = {
     "Moderation": "Moderation",
     "ModerationExtended": "Moderation",
     "ModerationPlus": "Moderation",
+    "ServerTools": "Moderation",
     "Utility": "Utility",
     "Snipe": "Utility",
     "Core": "Utility",
@@ -82,6 +83,8 @@ COMMAND_CATEGORY = {
     "setup": "Configuration",
     "setupmute": "Configuration",
     "log": "Configuration",
+    "channel": "Configuration",
+    "autothread": "Configuration",
 }
 
 POPULAR = ("antinuke", "voicemaster", "ticketpanel", "levels", "starboard", "vanity")
