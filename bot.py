@@ -128,6 +128,27 @@ class BleedClone(commands.Bot):
     # CONTEXT (gives every command a working ctx.send_help)
     # --------------------------------------------------------
 
+    # Groups whose bare invocation does something useful and must keep working.
+    BARE_GROUP_SKIP = {"nuke", "prefix", "tag"}
+
+    async def invoke(self, ctx):
+        """A command group run with no subcommand shows its paged command card."""
+        cmd = ctx.command
+        if (
+            cmd is not None
+            and ctx.interaction is None
+            and isinstance(cmd, commands.Group)
+            and cmd.qualified_name not in self.BARE_GROUP_SKIP
+            and any(not c.hidden for c in cmd.commands)
+            and not ctx.view.buffer[ctx.view.index:].strip()
+        ):
+            try:
+                if await cmd.can_run(ctx):
+                    return await ctx.send_help(cmd)
+            except commands.CommandError:
+                pass  # fall through so the normal error handling explains why
+        return await super().invoke(ctx)
+
     async def get_context(self, origin, /, *, cls=commands.Context):
         from cogs.help import HelpContext
 

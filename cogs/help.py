@@ -279,11 +279,23 @@ class HelpView(discord.ui.View):
 
 def _command_permissions(command: commands.Command) -> str:
     """Human-readable permission requirement for a command card."""
+    node = command
+    while node is not None:
+        perms = _own_permissions(node)
+        if perms:
+            return perms
+        node = node.parent
+    return "Everyone"
+
+
+def _own_permissions(command: commands.Command) -> str:
     perms = command.extras.get("perms")
     if perms:
         return perms
     found: list[str] = []
     for check in command.checks:
+        if "is_owner" in getattr(check, "__qualname__", ""):
+            found.append("Bot Owner")
         for cell in getattr(check, "__closure__", None) or ():
             try:
                 val = cell.cell_contents
@@ -291,12 +303,47 @@ def _command_permissions(command: commands.Command) -> str:
                 continue
             if isinstance(val, dict) and val and all(isinstance(k, str) for k in val):
                 found += [k.replace("_", " ").title() for k, v in val.items() if v is True]
-    return ", ".join(dict.fromkeys(found)) or "Everyone"
+            elif isinstance(val, str) and val in discord.Permissions.VALID_FLAGS:
+                found.append(val.replace("_", " ").title())
+    return ", ".join(dict.fromkeys(found))
+
+
+def _auto_example(command: commands.Command) -> str:
+    """Build a plausible example from the command's required parameters."""
+    parts = [command.qualified_name]
+    for name, param in command.clean_params.items():
+        if param.default is not param.empty or param.kind is param.VAR_POSITIONAL:
+            continue
+        ann = param.annotation
+        text = getattr(ann, "__name__", str(ann)).lower()
+        if "member" in text or "user" in text:
+            value = "@user"
+        elif "role" in text:
+            value = "@role"
+        elif "channel" in text:
+            value = "#channel"
+        elif "int" in text or "range" in text:
+            value = "5"
+        elif name in ("target", "person"):
+            value = "@user"
+        elif name in ("state", "toggle"):
+            value = "on"
+        elif name == "duration":
+            value = "10m"
+        elif name == "reason":
+            value = "spamming"
+        elif name in ("url", "link"):
+            value = "https://example.com"
+        else:
+            value = name
+        parts.append(value)
+    return " ".join(parts)
 
 
 def group_pages(group: commands.Group) -> list[commands.Command]:
     subs = [c for c in group.commands if not c.hidden]
-    return sorted(subs, key=lambda c: (c.extras.get("order", 999), c.name))
+    position = {c.name: i for i, c in enumerate(subs)}  # registration order as the tiebreak
+    return sorted(subs, key=lambda c: (c.extras.get("order", 999), position[c.name]))
 
 
 class GroupJumpSelect(discord.ui.Select):
@@ -346,7 +393,7 @@ class GroupHelpView(discord.ui.View):
         embed.add_field(name="Permissions", value=_command_permissions(cmd), inline=False)
         sig = f" {cmd.signature}" if cmd.signature else ""
         syntax = f"{cmd.qualified_name}{sig}"
-        example = cmd.extras.get("example") or cmd.qualified_name
+        example = cmd.extras.get("example") or _auto_example(cmd)
         embed.add_field(
             name="How To Use",
             value=f"```\nSyntax:  {syntax}\nExample: {example}\n```",
