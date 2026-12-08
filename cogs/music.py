@@ -396,9 +396,14 @@ class Music(commands.Cog):
                 raise
             # YouTube is blocking this host (no cookies set): play the same song
             # from SoundCloud, which doesn't require a login.
-            info = await self._extract(f"scsearch1:{track.title}")
+            # Look at several results: the top SoundCloud hit is often a DRM-protected
+            # (Go+) preview that can't be streamed, so skip those and take the first playable one.
+            info = await self._extract(f"scsearch6:{track.title}", {"ignoreerrors": True})
             if info and "entries" in info:
-                info = next((entry for entry in (info["entries"] or []) if entry), None)
+                info = next(
+                    (entry for entry in (info["entries"] or []) if entry and entry.get("url")),
+                    None,
+                )
             if not info or not info.get("url"):
                 raise RuntimeError("YouTube is blocking this host and I couldn't find the song on SoundCloud either.")
             track.url = info.get("webpage_url") or track.url
