@@ -182,6 +182,17 @@ class Music(commands.Cog):
         self._youtube_backoff_until = 0.0
 
     async def cog_load(self):
+        try:
+            import importlib.metadata as _md
+            def _v(n):
+                try:
+                    return _md.version(n)
+                except Exception:
+                    return "NOT INSTALLED"
+            _log.warning(f"[music] versions: discord.py={discord.__version__} davey={_v('davey')} "
+                         f"PyNaCl={_v('PyNaCl')} yt-dlp={_v('yt-dlp')}")
+        except Exception:
+            pass
         self.session = aiohttp.ClientSession()
 
     async def cog_unload(self):
@@ -581,6 +592,26 @@ class Music(commands.Cog):
                 state.current = None
                 state.voice_client = None
                 state.loop_mode = "off"
+
+    @commands.command(name="voicetest", help="Play a 4-second test tone to check that voice audio works.")
+    @commands.guild_only()
+    async def voicetest(self, ctx: commands.Context):
+        if ctx.author.voice is None or ctx.author.voice.channel is None:
+            return await ctx.send("Join a voice channel first.")
+        vc = await self._connect(ctx)
+        if vc.is_playing():
+            vc.stop()
+        src = discord.FFmpegPCMAudio(
+            "sine=frequency=440:duration=4",
+            before_options="-f lavfi",
+            options="-vn",
+        )
+        vc.play(src, after=lambda e: _log.warning(f"[music] voicetest finished: {e}"))
+        dave = getattr(vc, "dave_session", None)
+        await ctx.send(
+            "🔊 Playing a 4-second beep. Did you hear it?\n"
+            f"`voice: {type(vc).__name__}, dave_session: {'yes' if dave else 'no'}`"
+        )
 
     @commands.hybrid_command(name="play", aliases=["p"], description="Queue a track.")
     @commands.guild_only()
