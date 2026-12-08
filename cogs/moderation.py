@@ -291,19 +291,36 @@ class Moderation(commands.Cog):
     @commands.hybrid_command(name="forcenickname", aliases=["fn"], description="Lock a member's nickname — reverts it if they try to change it.")
     @commands.has_permissions(manage_nicknames=True)
     @commands.bot_has_permissions(manage_nicknames=True)
-    @app_commands.describe(member="Member to lock", new_nickname="Nickname to lock them to (leave blank to unlock)")
+    @app_commands.describe(member="Member to lock", new_nickname="Nickname to lock them to (leave blank if already locked to remove it)")
     async def forcenickname(self, ctx: commands.Context, member: discord.Member, *, new_nickname: str = None):
         ok, error = hierarchy_ok(ctx, member)
         if not ok:
             return await ctx.send(error)
-        if new_nickname and new_nickname.strip().lower() == "clear":
+        existing = await db.get_forced_nickname(ctx.guild.id, member.id)
+        unlock_words = ("clear", "off", "remove", "unlock", "reset", "none")
+        if (new_nickname and new_nickname.strip().lower() in unlock_words) or (not new_nickname and existing):
+            if not existing:
+                return await ctx.send(f"{member.mention} doesn't have a forced nickname.")
+            # remove the lock first, otherwise the listener would revert the reset
             await db.remove_forced_nickname(ctx.guild.id, member.id)
-            return await ctx.send(f"🔓 {member.mention}'s nickname is no longer locked.")
+            try:
+                await member.edit(nick=None, reason=f"Forced nickname removed by {ctx.author}")
+            except discord.HTTPException:
+                pass
+            return await ctx.send(f"🔓 Removed {member.mention}'s forced nickname — it's back to normal.")
         if not new_nickname:
             new_nickname = member.nick or member.name
-        await member.edit(nick=new_nickname, reason=f"Force-nicknamed by {ctx.author}")
+        new_nickname = new_nickname.strip()
+        if len(new_nickname) > 32:
+            return await ctx.send("Nicknames can be at most 32 characters.")
+        # save the lock first so the change below isn't treated as a bypass attempt
         await db.set_forced_nickname(ctx.guild.id, member.id, new_nickname)
-        await ctx.send(f"🔒 {member.mention}'s nickname is locked to **{new_nickname}**.")
+        try:
+            await member.edit(nick=new_nickname, reason=f"Force-nicknamed by {ctx.author}")
+        except discord.HTTPException:
+            await db.remove_forced_nickname(ctx.guild.id, member.id)
+            return await ctx.send("I couldn't change their nickname (is their role above mine?).")
+        await ctx.send(f"🔒 {member.mention}'s nickname is locked to **{new_nickname}**. Run `fn` on them again to remove it.")
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
