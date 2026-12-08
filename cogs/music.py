@@ -19,6 +19,9 @@ SPOTIFY_TRACK_RE = re.compile(r"open\.spotify\.com/track/([a-zA-Z0-9]+)")
 SPOTIFY_PLAYLIST_RE = re.compile(r"open\.spotify\.com/playlist/([a-zA-Z0-9]+)")
 SPOTIFY_ALBUM_RE = re.compile(r"open\.spotify\.com/album/([a-zA-Z0-9]+)")
 
+import logging
+_log = logging.getLogger("bleedclone")
+
 YDL_OPTS = {
     "format": "bestaudio/best",
     "noplaylist": True,
@@ -55,13 +58,13 @@ if _COOKIE_B64:
         YDL_OPTS["cookiefile"] = _cookie_path
         _txt = open(_cookie_path, "r", errors="replace").read()
         _names = {ln.split("\t")[5] for ln in _txt.splitlines() if ln.count("\t") >= 6 and not ln.startswith("#")}
-        print(f"[music] YouTube cookies loaded: {len(_names)} cookies; "
+        _log.warning(f"[music] YouTube cookies loaded: {len(_names)} cookies; "
               f"login cookies present: {bool(_names & {'SID', '__Secure-3PSID', 'LOGIN_INFO'})}")
     except Exception as _exc:
         # Keep anonymous extraction available if the optional cookie secret is invalid.
-        print(f"[music] YOUTUBE_COOKIES_B64 is set but could not be used: {_exc}")
+        _log.warning(f"[music] YOUTUBE_COOKIES_B64 is set but could not be used: {_exc}")
 else:
-    print("[music] No YOUTUBE_COOKIES_B64 set; using anonymous YouTube access.")
+    _log.warning("[music] No YOUTUBE_COOKIES_B64 set; using anonymous YouTube access.")
 
 FFMPEG_OPTIONS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
@@ -499,7 +502,7 @@ class Music(commands.Cog):
 
         def after_playing(error):
             if error:
-                print(f"[music] playback error in guild {guild.id}: {error}")
+                _log.warning(f"[music] playback error in guild {guild.id}: {error}")
             if generation != state.generation:
                 # We stopped this source on purpose (EQ change / disconnect) —
                 # don't advance the queue.
@@ -510,10 +513,10 @@ class Music(commands.Cog):
                 track.force_soundcloud = True
                 state.queue.insert(0, track)
                 state.current = None
-                print(f"[music] stream died instantly for {track.title!r}; retrying via SoundCloud")
+                _log.warning(f"[music] stream died instantly for {track.title!r}; retrying via SoundCloud")
             fut = asyncio.run_coroutine_threadsafe(self._play_next(guild), self.bot.loop)
             fut.add_done_callback(
-                lambda f: f.exception() and print(f"[music] failed to advance queue: {f.exception()}")
+                lambda f: f.exception() and _log.warning(f"[music] failed to advance queue: {f.exception()}")
             )
 
         if vc.is_playing() or vc.is_paused():
