@@ -452,7 +452,7 @@ class Music(commands.Cog):
         if generation != state.generation or state.current is None or vc is None:
             return
         if not (vc.is_playing() or vc.is_paused()):
-            await self._notify(state, f"⚠️ **{state.current.title}** didn't start playing (the audio stream failed). Skipping.")
+            await self._notify(state, f"⚠️ **{state.current.title}** didn't start playing (the audio stream failed).")
 
     async def _start_playing(self, guild: discord.Guild, track: "Track", seek: float = 0.0):
         state = self.get_state(guild.id)
