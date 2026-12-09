@@ -322,6 +322,26 @@ CREATE TABLE IF NOT EXISTS pending_role_restores (
     PRIMARY KEY (guild_id, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS notify_config (
+    guild_id INTEGER PRIMARY KEY,
+    owner_id INTEGER,
+    name TEXT
+);
+
+CREATE TABLE IF NOT EXISTS notify_optin (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS notify_pending (
+    user_id INTEGER NOT NULL,
+    guild_id INTEGER NOT NULL,
+    invite TEXT NOT NULL,
+    expires REAL NOT NULL,
+    PRIMARY KEY (user_id, guild_id)
+);
+
 CREATE TABLE IF NOT EXISTS filter_word_actions (
     guild_id INTEGER NOT NULL,
     word TEXT NOT NULL,
@@ -3141,6 +3161,62 @@ class Database:
     async def clear_pending_restores(self, guild_id):
         await self.conn.execute("DELETE FROM pending_role_restores WHERE guild_id = ?", (guild_id,))
         await self.conn.commit()
+
+    # ============================================================
+    # OPT-IN MOVE NOTIFICATIONS
+    # ============================================================
+
+    async def set_notify_config(self, guild_id, owner_id, name):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO notify_config (guild_id, owner_id, name) VALUES (?, ?, ?)",
+            (guild_id, owner_id, name),
+        )
+        await self.conn.commit()
+
+    async def get_notify_config(self, guild_id):
+        cur = await self.conn.execute("SELECT * FROM notify_config WHERE guild_id = ?", (guild_id,))
+        return await cur.fetchone()
+
+    async def notify_toggle(self, guild_id, user_id):
+        """Returns True if the user is now opted in, False if they were removed."""
+        cur = await self.conn.execute(
+            "SELECT 1 FROM notify_optin WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+        if await cur.fetchone():
+            await self.conn.execute(
+                "DELETE FROM notify_optin WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+            await self.conn.commit()
+            return False
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO notify_optin (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id))
+        await self.conn.commit()
+        return True
+
+    async def notify_list(self, guild_id):
+        cur = await self.conn.execute("SELECT user_id FROM notify_optin WHERE guild_id = ?", (guild_id,))
+        return [r["user_id"] for r in await cur.fetchall()]
+
+    async def notify_remove_everywhere(self, user_id):
+        await self.conn.execute("DELETE FROM notify_optin WHERE user_id = ?", (user_id,))
+        await self.conn.execute("DELETE FROM notify_pending WHERE user_id = ?", (user_id,))
+        await self.conn.commit()
+
+    async def notify_add_pending(self, user_id, guild_id, invite, expires):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO notify_pending (user_id, guild_id, invite, expires) VALUES (?, ?, ?, ?)",
+            (user_id, guild_id, invite, expires),
+        )
+        await self.conn.commit()
+
+    async def notify_pop_pending(self, user_id, now):
+        cur = await self.conn.execute(
+            "SELECT guild_id, invite FROM notify_pending WHERE user_id = ? AND expires > ? ORDER BY expires DESC",
+            (user_id, now),
+        )
+        rows = await cur.fetchall()
+        if rows:
+            await self.conn.execute("DELETE FROM notify_pending WHERE user_id = ?", (user_id,))
+            await self.conn.commit()
+        return rows
 
     # ============================================================
     # FORCED NICKNAMES

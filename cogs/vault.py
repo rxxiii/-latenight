@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import logging
+import re
 import random
 import time
 import zlib
@@ -115,6 +116,29 @@ class VerifyButtonView(discord.ui.View):
         await self.cog.start_challenge(interaction)
 
 
+class NotifyButtonView(discord.ui.View):
+    def __init__(self, cog: "Vault"):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Notify me if this server moves", style=discord.ButtonStyle.primary,
+                       emoji="🔔", custom_id="vault:notify")
+    async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None:
+            return
+        g = interaction.guild
+        await db.set_notify_config(g.id, g.owner_id, g.name)
+        on = await db.notify_toggle(g.id, interaction.user.id)
+        await interaction.response.send_message(
+            "🔔 You're on the list. If this server is ever lost, I'll DM you **once** with a new invite "
+            "(you must reply **yes** to get it). Press the button again to leave the list." if on else
+            "🔕 You're off the list. I won't DM you.", ephemeral=True)
+
+
+INVITE_RE = re.compile(r"^(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[A-Za-z0-9-]{2,32}/?$")
+NOTIFY_TTL = 7 * 24 * 3600
+
+
 class ConfirmRestoreView(discord.ui.View):
     def __init__(self, author_id: int):
         super().__init__(timeout=60)
@@ -156,6 +180,7 @@ class Vault(commands.Cog):
 
     async def cog_load(self):
         self.bot.add_view(VerifyButtonView(self))
+        self.bot.add_view(NotifyButtonView(self))
         self.auto_backup_loop.start()
 
     async def cog_unload(self):
@@ -644,6 +669,94 @@ class Vault(commands.Cog):
         return (f"✅ **Restore finished.** Created **{made_roles}** role(s) and **{made_channels}** channel(s); "
                 f"re-applied roles to **{given}** member(s). **{pending}** member(s) aren't here — they get their "
                 f"roles back automatically when they join. (Members must rejoin on their own; I can't pull them in.)")
+
+
+    # ======================================================================
+    # opt-in "the server moved" notifications
+    # ======================================================================
+
+    @commands.hybrid_group(name="notify", invoke_without_command=True,
+                           description="Opt-in list: members who want a DM with a new invite if the server is lost.",
+                           extras={"example": "notify setup #announcements", "perms": "Administrator"})
+    @commands.check(_is_admin)
+    async def notify(self, ctx: commands.Context):
+        await ctx.send_help(ctx.command)
+
+    @notify.command(name="setup", description="Post the opt-in button members press to join the notify list.")
+    @commands.check(_is_admin)
+    @commands.bot_has_permissions(send_messages=True, embed_links=True)
+    async def notify_setup(self, ctx: commands.Context, channel: discord.TextChannel):
+        await db.set_notify_config(ctx.guild.id, ctx.guild.owner_id, ctx.guild.name)
+        embed = discord.Embed(
+            title="Stay connected 🔔",
+            description=("Press the button if you'd like a DM with a new invite should this server ever be lost. "
+                         "I'll only message you if that happens, and only after you reply **yes**. "
+                         "Press again anytime to leave the list."),
+            color=discord.Color.blurple())
+        try:
+            await channel.send(embed=embed, view=NotifyButtonView(self))
+        except discord.HTTPException:
+            return await ctx.send("I can't post in that channel.")
+        await ctx.send(f"✅ Opt-in button posted in {channel.mention}.")
+
+    @notify.command(name="count", description="How many members are on the notify list.")
+    @commands.check(_is_admin)
+    async def notify_count(self, ctx: commands.Context):
+        await ctx.send(f"🔔 **{len(await db.notify_list(ctx.guild.id))}** member(s) have opted in.")
+
+    @notify.command(name="send", description="DM opted-in members that the server moved; they reply yes to get the invite.")
+    @commands.check(_is_admin)
+    @app_commands.describe(invite="discord.gg invite to the NEW server",
+                           source_server_id="ID of the old server (leave empty for this one)")
+    async def notify_send(self, ctx: commands.Context, invite: str, source_server_id: Optional[str] = None):
+        invite = invite.strip().strip("<>")
+        if not INVITE_RE.match(invite):
+            return await ctx.send("Give me a plain Discord invite like `https://discord.gg/abc123`.")
+        src_id = int(source_server_id) if source_server_id and source_server_id.isdigit() else ctx.guild.id
+        cfg = await db.get_notify_config(src_id)
+        if not cfg:
+            return await ctx.send("No notify list exists for that server.")
+        if cfg["owner_id"] != ctx.author.id:
+            return await ctx.send("Only the owner of the server the list belongs to can send it.")
+        users = await db.notify_list(src_id)
+        if not users:
+            return await ctx.send("Nobody is on the list.")
+        await ctx.send(f"📨 Messaging **{len(users)}** opted-in member(s) — this takes about {len(users) * 2 // 60 + 1} min.")
+        sent = failed = 0
+        expires = time.time() + NOTIFY_TTL
+        for uid in users:
+            try:
+                user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+                await db.notify_add_pending(uid, src_id, invite, expires)
+                await user.send(
+                    f"👋 You asked to be told if **{cfg['name']}** was ever lost — it has moved. "
+                    f"Reply **yes** to get the new invite, or **stop** to never hear from me again.")
+                sent += 1
+            except (discord.HTTPException, discord.Forbidden):
+                failed += 1
+            await asyncio.sleep(2)
+        await ctx.send(f"✅ Sent **{sent}**; **{failed}** couldn't be messaged (DMs closed).")
+
+    @commands.Cog.listener("on_message")
+    async def notify_replies(self, message: discord.Message):
+        if message.guild is not None or message.author.bot:
+            return
+        text = message.content.strip().lower().rstrip("!. ")
+        if text in ("stop", "unsubscribe", "no"):
+            await db.notify_remove_everywhere(message.author.id)
+            try:
+                await message.channel.send("🔕 Done — I won't message you about this again.")
+            except discord.HTTPException:
+                pass
+            return
+        if text in ("yes", "y", "yeah", "yep"):
+            rows = await db.notify_pop_pending(message.author.id, time.time())
+            if not rows:
+                return
+            try:
+                await message.channel.send(f"Here you go: {rows[0]['invite']}\nYour old roles come back automatically once you join.")
+            except discord.HTTPException:
+                pass
 
     # ---------- auto backups ----------
 
