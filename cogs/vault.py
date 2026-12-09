@@ -227,6 +227,9 @@ class Vault(commands.Cog):
             return await interaction.response.send_message(
                 f"Your account must be at least **{min_age} days** old to verify here.", ephemeral=True)
 
+        if not _row(cfg, "captcha", 0):
+            return await self._grant(interaction, cfg)  # plain button: one press and you're in
+
         code = "".join(random.choice(CAPTCHA_CHARS) for _ in range(5))
         self.challenges[key] = {"code": code, "expires": time.time() + CAPTCHA_TTL, "attempts": 0}
         image = _make_captcha(code)
@@ -259,6 +262,10 @@ class Vault(commands.Cog):
                 f"Wrong code ({MAX_ATTEMPTS - ch['attempts']} attempt(s) left). Press **Verify** for a new one.", ephemeral=True)
 
         self.challenges.pop(key, None)
+        await self._grant(interaction, cfg)
+
+    async def _grant(self, interaction: discord.Interaction, cfg):
+        guild, member = interaction.guild, interaction.user
         role = guild.get_role(cfg["role_id"]) if cfg else None
         if role is None:
             return await interaction.response.send_message("Verified role is missing — tell an admin.", ephemeral=True)
@@ -272,7 +279,10 @@ class Vault(commands.Cog):
                 "I couldn't give you the role (my role must be above it). Tell an admin.", ephemeral=True)
         age = (discord.utils.utcnow() - member.created_at).days
         await self._log_verify(guild, cfg, f"✅ {member} (`{member.id}`) verified — account {age}d old.")
-        await interaction.response.send_message("You're verified ✅ Welcome!", ephemeral=True)
+        await interaction.response.send_message(
+            "You're verified ✅ Welcome!\n\n🔔 Optional: press the button below if you'd like a DM with a new "
+            "invite should this server ever be lost.",
+            view=NotifyButtonView(self), ephemeral=True)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
@@ -321,7 +331,7 @@ class Vault(commands.Cog):
         cfg = await db.get_verify_config(ctx.guild.id)
         embed = discord.Embed(
             title=_row(cfg, "title") or "Verification required",
-            description=_row(cfg, "description") or "Press **Verify** and solve the captcha to get access to the server.",
+            description=_row(cfg, "description") or "Press **Verify** to get access to the server.",
             color=discord.Color.green(),
         )
         try:
@@ -368,6 +378,13 @@ class Vault(commands.Cog):
         await db.set_verify_config(ctx.guild.id, min_age_days=days)
         await ctx.send(f"✅ Accounts younger than **{days} days** can't verify." if days else "✅ Account-age check off.")
 
+    @verify.command(name="captcha", description="Require a captcha code (on) or just a button press (off, default).")
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(state="on or off")
+    async def verify_captcha(self, ctx: commands.Context, state: bool):
+        await db.set_verify_config(ctx.guild.id, captcha=int(state))
+        await ctx.send("✅ Members must solve a captcha code." if state else "✅ Verification is now just a button press — no code to type.")
+
     @verify.command(name="manual", description="Verify a member without the captcha.")
     @commands.has_permissions(manage_roles=True)
     async def verify_manual(self, ctx: commands.Context, member: discord.Member):
@@ -403,6 +420,7 @@ class Vault(commands.Cog):
         embed.add_field(name="Verified role", value=fmt(cfg["role_id"], "r"))
         embed.add_field(name="Unverified role", value=fmt(cfg["unverified_role_id"], "r"))
         embed.add_field(name="Log channel", value=fmt(cfg["log_channel_id"], "c"))
+        embed.add_field(name="Captcha", value="on" if _row(cfg, "captcha", 0) else "off (button only)")
         embed.add_field(name="Min account age", value=f"{cfg['min_age_days'] or 0} days")
         embed.add_field(name="Blacklisted", value=str(len(await db.verify_blacklist_list(g.id))))
         await ctx.send(embed=embed)

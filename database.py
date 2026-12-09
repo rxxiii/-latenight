@@ -662,6 +662,7 @@ class Database:
             ("filter_config", "spam_action", "TEXT DEFAULT 'warn'"),
             ("filter_config", "word_action", "TEXT DEFAULT 'timeout'"),
             ("filter_config", "timeout_minutes", "INTEGER DEFAULT 5"),
+            ("verify_config", "captcha", "INTEGER DEFAULT 0"),
             ("filter_config", "gif_scan", "INTEGER DEFAULT 1"),
             ("filter_config", "gif_ocr", "INTEGER DEFAULT 1"),
             ("filter_config", "match_mode", "TEXT DEFAULT 'aggressive'"),
