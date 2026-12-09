@@ -280,6 +280,48 @@ CREATE TABLE IF NOT EXISTS guild_filter_words (
     PRIMARY KEY (guild_id, word)
 );
 
+CREATE TABLE IF NOT EXISTS verify_config (
+    guild_id INTEGER PRIMARY KEY,
+    channel_id INTEGER,
+    message_id INTEGER,
+    role_id INTEGER,
+    unverified_role_id INTEGER,
+    log_channel_id INTEGER,
+    min_age_days INTEGER DEFAULT 0,
+    title TEXT,
+    description TEXT,
+    enabled INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS verify_blacklist (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    reason TEXT,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS server_backups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    name TEXT,
+    created_at REAL NOT NULL,
+    auto INTEGER DEFAULT 0,
+    data BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS backup_settings (
+    guild_id INTEGER PRIMARY KEY,
+    auto_hours INTEGER DEFAULT 0,
+    last_auto REAL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS pending_role_restores (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    role_names TEXT NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS filter_word_actions (
     guild_id INTEGER NOT NULL,
     word TEXT NOT NULL,
@@ -2972,6 +3014,132 @@ class Database:
                 channel_id,
             ),
         )
+        await self.conn.commit()
+
+    # ============================================================
+    # VERIFICATION CHECKPOINT
+    # ============================================================
+
+    async def get_verify_config(self, guild_id):
+        cur = await self.conn.execute("SELECT * FROM verify_config WHERE guild_id = ?", (guild_id,))
+        return await cur.fetchone()
+
+    async def set_verify_config(self, guild_id, **fields):
+        await self.conn.execute("INSERT OR IGNORE INTO verify_config (guild_id) VALUES (?)", (guild_id,))
+        if fields:
+            cols = ", ".join(f"{k} = ?" for k in fields)
+            await self.conn.execute(
+                f"UPDATE verify_config SET {cols} WHERE guild_id = ?", list(fields.values()) + [guild_id]
+            )
+        await self.conn.commit()
+
+    async def delete_verify_config(self, guild_id):
+        await self.conn.execute("DELETE FROM verify_config WHERE guild_id = ?", (guild_id,))
+        await self.conn.commit()
+
+    async def verify_blacklist_add(self, guild_id, user_id, reason=None):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO verify_blacklist (guild_id, user_id, reason) VALUES (?, ?, ?)",
+            (guild_id, user_id, reason),
+        )
+        await self.conn.commit()
+
+    async def verify_blacklist_remove(self, guild_id, user_id):
+        cur = await self.conn.execute(
+            "DELETE FROM verify_blacklist WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def verify_blacklist_get(self, guild_id, user_id):
+        cur = await self.conn.execute(
+            "SELECT * FROM verify_blacklist WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        return await cur.fetchone()
+
+    async def verify_blacklist_list(self, guild_id):
+        cur = await self.conn.execute("SELECT * FROM verify_blacklist WHERE guild_id = ?", (guild_id,))
+        return await cur.fetchall()
+
+    # ============================================================
+    # SERVER BACKUPS
+    # ============================================================
+
+    async def add_backup(self, guild_id, name, data: bytes, auto=False):
+        cur = await self.conn.execute(
+            "INSERT INTO server_backups (guild_id, name, created_at, auto, data) VALUES (?, ?, ?, ?, ?)",
+            (guild_id, name, __import__("time").time(), 1 if auto else 0, data),
+        )
+        await self.conn.commit()
+        return cur.lastrowid
+
+    async def list_backups(self, guild_id):
+        cur = await self.conn.execute(
+            "SELECT id, name, created_at, auto, LENGTH(data) AS size FROM server_backups "
+            "WHERE guild_id = ? ORDER BY id DESC",
+            (guild_id,),
+        )
+        return await cur.fetchall()
+
+    async def get_backup(self, backup_id):
+        cur = await self.conn.execute("SELECT * FROM server_backups WHERE id = ?", (backup_id,))
+        return await cur.fetchone()
+
+    async def delete_backup(self, guild_id, backup_id):
+        cur = await self.conn.execute(
+            "DELETE FROM server_backups WHERE id = ? AND guild_id = ?", (backup_id, guild_id)
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def trim_auto_backups(self, guild_id, keep=5):
+        await self.conn.execute(
+            "DELETE FROM server_backups WHERE guild_id = ? AND auto = 1 AND id NOT IN "
+            "(SELECT id FROM server_backups WHERE guild_id = ? AND auto = 1 ORDER BY id DESC LIMIT ?)",
+            (guild_id, guild_id, keep),
+        )
+        await self.conn.commit()
+
+    async def get_backup_settings(self, guild_id):
+        cur = await self.conn.execute("SELECT * FROM backup_settings WHERE guild_id = ?", (guild_id,))
+        return await cur.fetchone()
+
+    async def set_backup_settings(self, guild_id, **fields):
+        await self.conn.execute("INSERT OR IGNORE INTO backup_settings (guild_id) VALUES (?)", (guild_id,))
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        await self.conn.execute(
+            f"UPDATE backup_settings SET {cols} WHERE guild_id = ?", list(fields.values()) + [guild_id]
+        )
+        await self.conn.commit()
+
+    async def list_auto_backup_guilds(self):
+        cur = await self.conn.execute("SELECT * FROM backup_settings WHERE auto_hours > 0")
+        return await cur.fetchall()
+
+    async def save_pending_restore(self, guild_id, user_id, role_names_json):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO pending_role_restores (guild_id, user_id, role_names) VALUES (?, ?, ?)",
+            (guild_id, user_id, role_names_json),
+        )
+
+    async def commit(self):
+        await self.conn.commit()
+
+    async def pop_pending_restore(self, guild_id, user_id):
+        cur = await self.conn.execute(
+            "SELECT role_names FROM pending_role_restores WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        if row:
+            await self.conn.execute(
+                "DELETE FROM pending_role_restores WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+            )
+            await self.conn.commit()
+        return row["role_names"] if row else None
+
+    async def clear_pending_restores(self, guild_id):
+        await self.conn.execute("DELETE FROM pending_role_restores WHERE guild_id = ?", (guild_id,))
         await self.conn.commit()
 
     # ============================================================
