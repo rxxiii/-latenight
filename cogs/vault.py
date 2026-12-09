@@ -734,15 +734,34 @@ class Vault(commands.Cog):
                 file=discord.File(io.BytesIO("\n".join(str(u) for u in users).encode()), filename="notify_list.txt"))
         await ctx.send(f"🔔 **{len(users)}** opted in:\n{text}", allowed_mentions=discord.AllowedMentions.none())
 
-    @notify.command(name="add", description="Add a member to the notify list (only with their permission).")
+    @notify.command(name="add", description="Add member(s) who asked to be on the notify list. Separate several IDs with commas (max 25).")
     @commands.check(_is_admin)
-    async def notify_add(self, ctx: commands.Context, member: discord.Member):
+    @app_commands.describe(members="Member IDs or mentions, separated by commas")
+    async def notify_add(self, ctx: commands.Context, *, members: str):
+        ids = list(dict.fromkeys(int(x) for x in re.findall(r"\d{15,20}", members)))
+        if not ids:
+            return await ctx.send("Give me member IDs or mentions, separated by commas.")
+        if len(ids) > 25:
+            return await ctx.send("Add at most 25 at a time — and only people who've asked to be on the list. "
+                                  "For everyone else, use the 🔔 opt-in button (`notify setup`).")
         await db.set_notify_config(ctx.guild.id, ctx.guild.owner_id, ctx.guild.name)
-        if member.id in await db.notify_list(ctx.guild.id):
-            return await ctx.send("They're already on the list.")
-        await db.notify_toggle(ctx.guild.id, member.id)
-        await ctx.send(f"✅ Added {member.mention}. Only do this for people who've asked to be on it.",
-                       allowed_mentions=discord.AllowedMentions.none())
+        have = set(await db.notify_list(ctx.guild.id))
+        added, already, missing = [], [], []
+        for uid in ids:
+            if ctx.guild.get_member(uid) is None:
+                missing.append(uid)
+            elif uid in have:
+                already.append(uid)
+            else:
+                await db.notify_toggle(ctx.guild.id, uid)
+                added.append(uid)
+        parts = [f"✅ Added **{len(added)}**."]
+        if already:
+            parts.append(f"{len(already)} already on the list.")
+        if missing:
+            parts.append(f"{len(missing)} aren't in this server: " + ", ".join(f"`{m}`" for m in missing[:10]))
+        parts.append("Only add people who've asked to be on it.")
+        await ctx.send(" ".join(parts))
 
     @notify.command(name="remove", description="Remove a member from the notify list.")
     @commands.check(_is_admin)
