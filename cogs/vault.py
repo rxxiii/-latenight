@@ -741,7 +741,7 @@ class Vault(commands.Cog):
         ids = list(dict.fromkeys(int(x) for x in re.findall(r"\d{15,20}", members)))
         if not ids:
             return await ctx.send("Give me member IDs or mentions, separated by commas.")
-        if len(ids) > 25:
+        if len(ids) > 1500:
             return await ctx.send("Add at most 25 at a time — and only people who've asked to be on the list. "
                                   "For everyone else, use the 🔔 opt-in button (`notify setup`).")
         await db.set_notify_config(ctx.guild.id, ctx.guild.owner_id, ctx.guild.name)
