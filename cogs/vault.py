@@ -699,6 +699,41 @@ class Vault(commands.Cog):
             return await ctx.send("I can't post in that channel.")
         await ctx.send(f"✅ Opt-in button posted in {channel.mention}.")
 
+    @notify.command(name="list", description="Show who is on the opt-in notify list.")
+    @commands.check(_is_admin)
+    async def notify_list_cmd(self, ctx: commands.Context):
+        users = await db.notify_list(ctx.guild.id)
+        if not users:
+            return await ctx.send("Nobody has opted in yet. Post the button with `notify setup #channel`.")
+        lines = []
+        for uid in users:
+            m = ctx.guild.get_member(uid)
+            lines.append(f"{m.mention if m else '*(left)*'} `{uid}`")
+        text = "\n".join(lines)
+        if len(text) > 1800:
+            return await ctx.send(
+                f"🔔 **{len(users)}** opted in.",
+                file=discord.File(io.BytesIO("\n".join(str(u) for u in users).encode()), filename="notify_list.txt"))
+        await ctx.send(f"🔔 **{len(users)}** opted in:\n{text}", allowed_mentions=discord.AllowedMentions.none())
+
+    @notify.command(name="add", description="Add a member to the notify list (only with their permission).")
+    @commands.check(_is_admin)
+    async def notify_add(self, ctx: commands.Context, member: discord.Member):
+        await db.set_notify_config(ctx.guild.id, ctx.guild.owner_id, ctx.guild.name)
+        if member.id in await db.notify_list(ctx.guild.id):
+            return await ctx.send("They're already on the list.")
+        await db.notify_toggle(ctx.guild.id, member.id)
+        await ctx.send(f"✅ Added {member.mention}. Only do this for people who've asked to be on it.",
+                       allowed_mentions=discord.AllowedMentions.none())
+
+    @notify.command(name="remove", description="Remove a member from the notify list.")
+    @commands.check(_is_admin)
+    async def notify_remove(self, ctx: commands.Context, user: discord.User):
+        if user.id not in await db.notify_list(ctx.guild.id):
+            return await ctx.send("They aren't on the list.")
+        await db.notify_toggle(ctx.guild.id, user.id)
+        await ctx.send("✅ Removed.")
+
     @notify.command(name="count", description="How many members are on the notify list.")
     @commands.check(_is_admin)
     async def notify_count(self, ctx: commands.Context):
