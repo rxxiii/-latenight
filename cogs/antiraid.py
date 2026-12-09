@@ -323,7 +323,7 @@ class AntiRaid(commands.Cog):
         await ctx.send(
             f"Selfbot / token-spam protection: **{'on' if c['selfbot'] else 'off'}** — "
             f"{c['selfbot_messages']}+ messages in {c['selfbot_seconds']}s across {c['selfbot_channels']}+ channels "
-            f"(or the same message in {c['selfbot_channels']}+ channels) → **{c['selfbot_action']}** + their recent messages deleted. "
+            f"(or the same message — or links containing `/` / `discord.gg/` — in {c['selfbot_channels']}+ channels) → **{c['selfbot_action']}** + their recent messages deleted. "
             f"Whitelist trusted bots with `antiraid whitelist add`."
         )
 
@@ -548,7 +548,9 @@ class AntiRaid(commands.Cog):
 
         now = time.time()
         hist = self.sb_history[key]
-        hist.append((now, message.channel.id, message.id, self._content_key(message)))
+        has_link = "/" in (message.content or "") or "discord.gg" in (message.content or "").lower() \
+            or any("/" in (e.url or "") for e in message.embeds)
+        hist.append((now, message.channel.id, message.id, self._content_key(message), has_link))
         while hist and now - hist[0][0] > max(window, 20):
             hist.popleft()
 
@@ -563,7 +565,11 @@ class AntiRaid(commands.Cog):
                 same_chans = {h[1] for h in hist if h[3] == k}
         cross_post = len(same_chans) >= n_chans
 
-        if not (burst or cross_post):
+        # Raiders vary their text, but they all carry a link / invite ("/" or "discord.gg/").
+        link_hits = [h for h in hist if h[4] and now - h[0] <= window]
+        link_spam = len({h[1] for h in link_hits}) >= n_chans
+
+        if not (burst or cross_post or link_spam):
             return
         if await db.antiraid_is_whitelisted(message.guild.id, member.id):
             return
@@ -572,6 +578,8 @@ class AntiRaid(commands.Cog):
         try:
             await self._handle_selfbot(message, member, config, list(hist),
                                        "same message posted across channels" if cross_post and not burst
+                                       else f"links/invites posted in {len({h[1] for h in link_hits})} channels within {window}s"
+                                       if link_spam and not burst
                                        else f"{len(recent)} messages in {window}s across {len(chans)} channels")
         finally:
             self.sb_history.pop(key, None)
@@ -584,7 +592,7 @@ class AntiRaid(commands.Cog):
 
         # remove everything they just sent
         by_channel: dict[int, list[int]] = defaultdict(list)
-        for _, ch_id, msg_id, _ in hist:
+        for _, ch_id, msg_id, *_rest in hist:
             by_channel[ch_id].append(msg_id)
         for ch_id, ids in by_channel.items():
             ch = guild.get_channel(ch_id) or guild.get_thread(ch_id)

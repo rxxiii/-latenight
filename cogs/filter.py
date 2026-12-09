@@ -1243,7 +1243,8 @@ class Filter(commands.Cog):
             return ""
 
     async def _check_image_attachments(
-        self, message: discord.Message, filter_words: list[str], mode: str = "aggressive", nsfw: bool = False
+        self, message: discord.Message, filter_words: list[str], mode: str = "aggressive", nsfw: bool = False,
+        skip_gifs: bool = False,
     ) -> tuple[str, str] | None:
         """OCR image attachments: blocked words via the bypass-resistant matcher, and
         (optionally) nudity/gore. Returns ('word', w) / ('nsfw', category) / None."""
@@ -1251,6 +1252,8 @@ class Filter(commands.Cog):
             return None
 
         for attachment in message.attachments:
+            if skip_gifs and (attachment.filename.lower().endswith(".gif") or (attachment.content_type or "") == "image/gif"):
+                continue  # GIFs were already scanned frame-by-frame
             extracted = await self._ocr_attachment(attachment)
             if not extracted:
                 continue
@@ -1279,33 +1282,49 @@ class Filter(commands.Cog):
             return ""
         return re.sub(r"[-_+/.]+", " ", path)
 
+    MAX_SCAN_FRAMES = 60
+    FRAMES_PER_REQUEST = 12
+
     async def _gif_frames(self, data: bytes) -> list[bytes]:
-        """Pull up to 3 frames out of a GIF with ffmpeg (start, middle-ish, later)."""
+        """Every frame of a GIF/MP4 (downscaled), evenly thinned to MAX_SCAN_FRAMES if it has more."""
         import shutil
         import tempfile
         if not shutil.which("ffmpeg"):
             return []
         frames: list[bytes] = []
         with tempfile.TemporaryDirectory() as tmp:
-            src = os.path.join(tmp, "in.gif")
+            src = os.path.join(tmp, "in.bin")
             with open(src, "wb") as f:
                 f.write(data)
             proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-v", "error", "-i", src, "-vf", "fps=1,scale='min(640,iw)':-2",
-                "-frames:v", "6", os.path.join(tmp, "f%02d.png"),
+                "ffmpeg", "-v", "error", "-i", src, "-vf", "scale='min(448,iw)':-2",
+                "-vsync", "0", "-frames:v", "600", "-q:v", "4", os.path.join(tmp, "f%04d.jpg"),
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             )
             try:
-                await asyncio.wait_for(proc.wait(), timeout=15)
+                await asyncio.wait_for(proc.wait(), timeout=40)
             except asyncio.TimeoutError:
                 proc.kill()
                 return []
-            names = sorted(n for n in os.listdir(tmp) if n.startswith("f"))
-            pick = [names[i] for i in sorted({0, len(names) // 2, len(names) - 1})] if names else []
-            for n in pick:
+            names = sorted(n for n in os.listdir(tmp) if n.startswith("f") and n.endswith(".jpg"))
+            if len(names) > self.MAX_SCAN_FRAMES:
+                step = len(names) / self.MAX_SCAN_FRAMES
+                names = [names[int(i * step)] for i in range(self.MAX_SCAN_FRAMES)]
+            for n in names:
                 with open(os.path.join(tmp, n), "rb") as f:
                     frames.append(f.read())
         return frames
+
+    async def _scan_frames(self, frames: list[bytes]) -> list[str]:
+        """Classify all frames, FRAMES_PER_REQUEST at a time, a few requests in parallel."""
+        chunks = [frames[i:i + self.FRAMES_PER_REQUEST] for i in range(0, len(frames), self.FRAMES_PER_REQUEST)]
+        sem = asyncio.Semaphore(4)
+
+        async def one(chunk):
+            async with sem:
+                return await self._ocr_multi([(f, "image/jpeg") for f in chunk])
+
+        return [r for r in await asyncio.gather(*(one(c) for c in chunks)) if r]
 
     async def _download(self, url: str) -> bytes:
         try:
@@ -1370,23 +1389,27 @@ class Filter(commands.Cog):
             if not data:
                 _log.warning("GIF scan: could not download %s", url.split("?")[0][:120])
                 continue
-            if kind == "video" or data[4:8] == b"ftyp":
-                items = [(data, "video/mp4")]
-            elif data[:3] == b"GIF":
-                items = [(f, "image/png") for f in await self._gif_frames(data)]
+            if kind == "video" or data[4:8] == b"ftyp" or data[:3] == b"GIF":
+                frames = await self._gif_frames(data)
+                if frames:
+                    outs = await self._scan_frames(frames)
+                elif kind == "video" or data[4:8] == b"ftyp":
+                    outs = [await self._ocr_multi([(data, "video/mp4")])]  # no ffmpeg: let Gemini sample it
+                else:
+                    outs = []
             else:
-                items = [(data, "image/jpeg" if data[:2] == b"\xff\xd8" else "image/png")]
-            out = await self._ocr_multi(items)
-            if not out:
-                continue
-            cat = re.search(r"CATEGORY\s*=\s*([A-Z_]+)", out, re.IGNORECASE)
-            if nsfw and cat and cat.group(1).upper() in self.NSFW_CATEGORIES:
-                return "nsfw", cat.group(1).upper()
-            if use_ocr and words:
-                m = re.search(r"TEXT\s*=\s*(.*)$", out, re.IGNORECASE | re.DOTALL)
-                hit = find_filter_match((m.group(1) if m else out).strip(), words, mode)
-                if hit:
-                    return "word", hit
+                outs = [await self._ocr_multi([(data, "image/jpeg" if data[:2] == b"\xff\xd8" else "image/png")])]
+            for out in outs:
+                if not out:
+                    continue
+                cat = re.search(r"CATEGORY\s*=\s*([A-Z_]+)", out, re.IGNORECASE)
+                if nsfw and cat and cat.group(1).upper() in self.NSFW_CATEGORIES:
+                    return "nsfw", cat.group(1).upper()
+                if use_ocr and words:
+                    m = re.search(r"TEXT\s*=\s*(.*)$", out, re.IGNORECASE | re.DOTALL)
+                    hit = find_filter_match((m.group(1) if m else out).strip(), words, mode)
+                    if hit:
+                        return "word", hit
         return None
 
     async def _check_message(self, message: discord.Message) -> bool:
@@ -1439,7 +1462,8 @@ class Filter(commands.Cog):
 
         # Then inspect image attachments. This catches blocked words rendered
         # inside screenshots, memes, photos, GIFs, etc. when OCR can read them.
-        image_match = await self._check_image_attachments(message, words, mode, bool(self._cfg(config, "gif_nsfw", 1)))
+        image_match = await self._check_image_attachments(
+            message, words, mode, bool(self._cfg(config, "gif_nsfw", 1)), bool(self._cfg(config, "gif_scan", 1)))
         if image_match and image_match[0] == "word":
             a, m = punish_for(image_match[1])
             await self._apply_action(message, "a blocked word in an image", a, m)
