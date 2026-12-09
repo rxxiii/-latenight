@@ -792,20 +792,29 @@ class Vault(commands.Cog):
         if not users:
             return await ctx.send("Nobody is on the list.")
         await ctx.send(f"📨 Messaging **{len(users)}** opted-in member(s) — this takes about {len(users) * 2 // 60 + 1} min.")
-        sent = failed = 0
+        sent = failed = skipped = 0
         for uid in users:
+            if self.bot.user and uid == self.bot.user.id:
+                skipped += 1
+                continue
             try:
                 user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+                if user.bot:
+                    skipped += 1
+                    continue
                 await user.send(
                     f"👋 You asked to be told if **{cfg['name']}** was ever lost — it has moved.\n"
                     f"New invite: {invite}\n"
                     f"Your old roles come back automatically when you join. "
                     f"Reply **stop** and I'll never message you about this again.")
                 sent += 1
-            except (discord.HTTPException, discord.Forbidden):
+            except Exception as e:  # one bad entry must never stop the whole run
                 failed += 1
+                if not isinstance(e, (discord.Forbidden, discord.NotFound)):
+                    _log.warning("notify send: could not DM %s: %r", uid, e)
             await asyncio.sleep(2)
-        await ctx.send(f"✅ Sent **{sent}**; **{failed}** couldn't be messaged (DMs closed).")
+        await ctx.send(f"✅ Sent **{sent}**; **{failed}** couldn't be messaged (DMs closed or account gone)"
+                       + (f"; {skipped} skipped (bots)." if skipped else "."))
 
     @commands.Cog.listener("on_message")
     async def notify_replies(self, message: discord.Message):
