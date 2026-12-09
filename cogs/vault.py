@@ -757,8 +757,8 @@ class Vault(commands.Cog):
     async def notify_count(self, ctx: commands.Context):
         await ctx.send(f"🔔 **{len(await db.notify_list(ctx.guild.id))}** member(s) have opted in.")
 
-    @notify.command(name="send", description="DM opted-in members that the server moved; they reply yes to get the invite.")
-    @commands.check(_is_admin)
+    @notify.command(name="send", description="[Bot owner] DM opted-in members that the server moved; they reply yes to get the invite.")
+    @commands.is_owner()
     @app_commands.describe(invite="discord.gg invite to the NEW server",
                            source_server_id="ID of the old server (leave empty for this one)")
     async def notify_send(self, ctx: commands.Context, invite: str, source_server_id: Optional[str] = None):
@@ -769,8 +769,6 @@ class Vault(commands.Cog):
         cfg = await db.get_notify_config(src_id)
         if not cfg:
             return await ctx.send("No notify list exists for that server.")
-        if cfg["owner_id"] != ctx.author.id:
-            return await ctx.send("Only the owner of the server the list belongs to can send it.")
         users = await db.notify_list(src_id)
         if not users:
             return await ctx.send("Nobody is on the list.")
