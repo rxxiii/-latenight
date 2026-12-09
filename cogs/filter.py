@@ -281,7 +281,9 @@ FILTER_OPTIONS = {
 # Optional image OCR. Set GEMINI_API_KEY in the deployment environment to
 # enable checking text embedded inside uploaded images/GIFs.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
+# Tried in order if a model is retired (HTTP 404); the first one that works is remembered.
+GEMINI_FALLBACK_MODELS = ("gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite")
 MAX_IMAGE_BYTES = 19 * 1024 * 1024
 IMAGE_OCR_TIMEOUT = 12
 
@@ -404,6 +406,8 @@ class Filter(commands.Cog):
     """Word filter, invite link filter, and multi-layer spam detection.
     Checks new messages, edited messages, and supports a manual backfill
     scan (,filter scan) over recent channel history."""
+
+    _gemini_model: Optional[str] = None
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -1205,19 +1209,34 @@ class Filter(commands.Cog):
                               "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")
                 ],
             }
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{urllib.parse.quote(GEMINI_MODEL, safe='')}:generateContent"
-                f"?key={urllib.parse.quote(GEMINI_API_KEY, safe='')}"
-            )
             timeout = aiohttp.ClientTimeout(total=IMAGE_OCR_TIMEOUT * 2)
+            candidates_models = [self._gemini_model] if getattr(self, "_gemini_model", None) else []
+            for m in (GEMINI_MODEL, *GEMINI_FALLBACK_MODELS):
+                if m not in candidates_models:
+                    candidates_models.append(m)
+            data = None
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, json=payload) as response:
-                    if response.status >= 400:
-                        body = (await response.text())[:200].replace(GEMINI_API_KEY, "***")
-                        _log.warning("Gemini scan failed: HTTP %s %s", response.status, body)
-                        return ""
-                    data = await response.json(content_type=None)
+                for model in candidates_models:
+                    url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{urllib.parse.quote(model, safe='')}:generateContent"
+                        f"?key={urllib.parse.quote(GEMINI_API_KEY, safe='')}"
+                    )
+                    async with session.post(url, json=payload) as response:
+                        if response.status == 404:
+                            _log.warning("Gemini model %s unavailable (404), trying the next one", model)
+                            continue
+                        if response.status >= 400:
+                            body = (await response.text())[:200].replace(GEMINI_API_KEY, "***")
+                            _log.warning("Gemini scan failed: HTTP %s %s", response.status, body)
+                            return ""
+                        data = await response.json(content_type=None)
+                        if self._gemini_model != model:
+                            self._gemini_model = model
+                            _log.warning("Gemini scanning is using model %s", model)
+                        break
+            if data is None:
+                return ""
 
             block = (data.get("promptFeedback") or {}).get("blockReason")
             if block:
