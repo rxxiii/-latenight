@@ -1223,8 +1223,9 @@ class Filter(commands.Cog):
                         f"?key={urllib.parse.quote(GEMINI_API_KEY, safe='')}"
                     )
                     async with session.post(url, json=payload) as response:
-                        if response.status == 404:
-                            _log.warning("Gemini model %s unavailable (404), trying the next one", model)
+                        if response.status in (404, 429, 503):
+                            # retired model / out of quota / overloaded: quotas are per model, so try the next
+                            _log.warning("Gemini model %s unavailable (HTTP %s), trying the next one", model, response.status)
                             continue
                         if response.status >= 400:
                             body = (await response.text())[:200].replace(GEMINI_API_KEY, "***")
