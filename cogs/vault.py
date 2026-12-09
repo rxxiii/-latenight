@@ -131,13 +131,12 @@ class NotifyButtonView(discord.ui.View):
         on = await db.notify_toggle(g.id, interaction.user.id)
         await interaction.response.send_message(
             "✅ **Added.** You've just been added to the notify list — if this server is ever lost I'll DM you "
-            "**once** with a new invite (you reply **yes** to get it). Press the button again to remove yourself."
+            "**once** with the new invite. Press the button again to remove yourself."
             if on else
             "🔕 **Removed.** You were on the notify list and I've taken you off — I won't DM you.", ephemeral=True)
 
 
 INVITE_RE = re.compile(r"^(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[A-Za-z0-9-]{2,32}/?$")
-NOTIFY_TTL = 7 * 24 * 3600
 
 
 class ConfirmRestoreView(discord.ui.View):
@@ -709,7 +708,7 @@ class Vault(commands.Cog):
         embed = discord.Embed(
             title="Stay connected 🔔",
             description=("Press the button if you'd like a DM with a new invite should this server ever be lost. "
-                         "I'll only message you if that happens, and only after you reply **yes**. "
+                         "I'll only message you if that happens, "
                          "Press again anytime to leave the list."),
             color=discord.Color.blurple())
         try:
@@ -758,7 +757,7 @@ class Vault(commands.Cog):
     async def notify_count(self, ctx: commands.Context):
         await ctx.send(f"🔔 **{len(await db.notify_list(ctx.guild.id))}** member(s) have opted in.")
 
-    @notify.command(name="send", description="[Bot owner] DM opted-in members that the server moved; they reply yes to get the invite.")
+    @notify.command(name="send", description="[Bot owner] DM opted-in members the new invite because the server moved.")
     @commands.is_owner()
     @app_commands.describe(invite="discord.gg invite to the NEW server",
                            source_server_id="ID of the old server (leave empty for this one)")
@@ -775,14 +774,14 @@ class Vault(commands.Cog):
             return await ctx.send("Nobody is on the list.")
         await ctx.send(f"📨 Messaging **{len(users)}** opted-in member(s) — this takes about {len(users) * 2 // 60 + 1} min.")
         sent = failed = 0
-        expires = time.time() + NOTIFY_TTL
         for uid in users:
             try:
                 user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
-                await db.notify_add_pending(uid, src_id, invite, expires)
                 await user.send(
-                    f"👋 You asked to be told if **{cfg['name']}** was ever lost — it has moved. "
-                    f"Reply **yes** to get the new invite, or **stop** to never hear from me again.")
+                    f"👋 You asked to be told if **{cfg['name']}** was ever lost — it has moved.\n"
+                    f"New invite: {invite}\n"
+                    f"Your old roles come back automatically when you join. "
+                    f"Reply **stop** and I'll never message you about this again.")
                 sent += 1
             except (discord.HTTPException, discord.Forbidden):
                 failed += 1
