@@ -130,9 +130,10 @@ class NotifyButtonView(discord.ui.View):
         await db.set_notify_config(g.id, g.owner_id, g.name)
         on = await db.notify_toggle(g.id, interaction.user.id)
         await interaction.response.send_message(
-            "🔔 You're on the list. If this server is ever lost, I'll DM you **once** with a new invite "
-            "(you must reply **yes** to get it). Press the button again to leave the list." if on else
-            "🔕 You're off the list. I won't DM you.", ephemeral=True)
+            "✅ **Added.** You've just been added to the notify list — if this server is ever lost I'll DM you "
+            "**once** with a new invite (you reply **yes** to get it). Press the button again to remove yourself."
+            if on else
+            "🔕 **Removed.** You were on the notify list and I've taken you off — I won't DM you.", ephemeral=True)
 
 
 INVITE_RE = re.compile(r"^(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[A-Za-z0-9-]{2,32}/?$")
