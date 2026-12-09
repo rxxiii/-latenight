@@ -1,4 +1,5 @@
 import datetime
+import logging
 import os
 import json
 import re
@@ -237,6 +238,7 @@ INVITE_TIMEOUT_MINUTES = 5
 WORD_TIMEOUT_MINUTES = 5
 
 EMOJI_PATTERN = re.compile(r"<a?:\w{2,}:\d+>|[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_log = logging.getLogger("bleedclone")
 CAPS_MIN_LETTERS = 10  # ignore short messages for the caps filter
 
 # Punishments that can be combined for a filter hit, e.g. `timeout+warn+dm`.
@@ -270,6 +272,9 @@ FILTER_OPTIONS = {
     "match_mode": ("match_mode", "choice", ("aggressive", "strict"), None, "aggressive = catches bypasses, strict = whole words only"),
     "use_global_words": ("use_global_words", "bool", None, None, "Also apply the bot-owner's shared word list (off by default)"),
     "gif_scan": ("gif_scan", "bool", None, None, "Scan GIFs (names, titles, tags, links) for blocked words (on/off)"),
+    "gif_nsfw": ("gif_nsfw", "bool", None, None, "Remove GIFs/images containing nudity or gore — needs GEMINI_API_KEY (on/off)"),
+    "nsfw_action": ("nsfw_action", "actions", None, None, "What happens on explicit GIFs (combine: delete, warn, timeout, kick, ban, dm)"),
+    "scan_staff": ("scan_staff", "bool", None, None, "Also scan messages from staff (good for testing; off by default)"),
     "gif_ocr": ("gif_ocr", "bool", None, None, "Also read text inside GIF frames — needs GEMINI_API_KEY (on/off)"),
 }
 
@@ -1160,88 +1165,90 @@ class Filter(commands.Cog):
 
     async def _ocr_bytes(self, image_bytes: bytes, mime: str) -> str:
         """Run Gemini OCR/classification on raw image bytes."""
-        if not GEMINI_API_KEY or not image_bytes:
+        return await self._ocr_multi([(image_bytes, mime)])
+
+    async def _ocr_multi(self, items: list[tuple[bytes, str]]) -> str:
+        """Classify + OCR one image, several frames of one animation, or a short video.
+
+        Returns 'CATEGORY=<...>; TEXT=<...>' or '' when nothing could be read.
+        If Gemini itself refuses to look at the content for safety reasons, that is
+        treated as flagged (OTHER_BLOCKED) instead of silently passing it.
+        """
+        items = [(b, m) for b, m in items if b]
+        if not GEMINI_API_KEY or not items:
             return ""
         try:
+            what = "image" if len(items) == 1 else "set of frames from one animation"
             prompt = (
-                "Analyze this uploaded image for server content moderation. "
-                "First read any clearly visible text, then classify the visual "
+                f"Analyze this uploaded {what} for server content moderation. "
+                "First read any clearly visible text (captions, subtitles, signs), then classify the visual "
                 "content. Return ONLY one line in this exact format: "
                 "CATEGORY=<NONE|NUDITY|SEXUAL|GORE|BLOOD|GRAPHIC_VIOLENCE|OTHER_BLOCKED>; "
                 "TEXT=<visible text>. "
-                "Use NUDITY for exposed genitals/nudity, SEXUAL for explicit sexual "
+                "Use NUDITY for exposed genitals, breasts or buttocks, SEXUAL for explicit sexual "
                 "acts or pornographic imagery, GORE for graphic injury/body trauma, "
                 "BLOOD for prominent blood, and GRAPHIC_VIOLENCE for graphic violent "
                 "imagery. Use NONE when none of these are present. Do not infer or "
                 "guess; only classify what is visibly present. If there is no readable "
                 "text, use an empty TEXT value."
             )
+            parts = [{"text": prompt}]
+            for data, mime in items:
+                parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode("ascii")}})
 
             payload = {
-                "contents": [{
-                    "parts": [
-                        {"text": prompt},
-                        {
-                            "inline_data": {
-                                "mime_type": mime,
-                                "data": base64.b64encode(image_bytes).decode("ascii"),
-                            }
-                        },
-                    ]
-                }],
-                "generationConfig": {
-                    "temperature": 0,
-                    "maxOutputTokens": 1024,
-                },
+                "contents": [{"parts": parts}],
+                "generationConfig": {"temperature": 0, "maxOutputTokens": 1024},
+                "safetySettings": [
+                    {"category": c, "threshold": "BLOCK_NONE"}
+                    for c in ("HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
+                              "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")
+                ],
             }
-
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{urllib.parse.quote(GEMINI_MODEL, safe='')}:generateContent"
                 f"?key={urllib.parse.quote(GEMINI_API_KEY, safe='')}"
             )
-
-            timeout = aiohttp.ClientTimeout(total=IMAGE_OCR_TIMEOUT)
+            timeout = aiohttp.ClientTimeout(total=IMAGE_OCR_TIMEOUT * 2)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(url, json=payload) as response:
                     if response.status >= 400:
+                        body = (await response.text())[:200].replace(GEMINI_API_KEY, "***")
+                        _log.warning("Gemini scan failed: HTTP %s %s", response.status, body)
                         return ""
-
                     data = await response.json(content_type=None)
 
+            block = (data.get("promptFeedback") or {}).get("blockReason")
+            if block:
+                _log.warning("Gemini refused to view content (%s) — treating as flagged", block)
+                return "CATEGORY=OTHER_BLOCKED; TEXT="
             candidates = data.get("candidates") or []
             if not candidates:
                 return ""
-
-            parts = (
-                candidates[0]
-                .get("content", {})
-                .get("parts", [])
-            )
-
-            result = " ".join(
-                str(part.get("text", ""))
-                for part in parts
+            cand = candidates[0]
+            if cand.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "IMAGE_SAFETY") and not (cand.get("content") or {}).get("parts"):
+                _log.warning("Gemini withheld an answer (%s) — treating as flagged", cand.get("finishReason"))
+                return "CATEGORY=OTHER_BLOCKED; TEXT="
+            out = " ".join(
+                str(part.get("text", "")) for part in (cand.get("content", {}).get("parts") or [])
                 if isinstance(part, dict) and part.get("text")
             ).strip()
-            return result
-
-        except (aiohttp.ClientError, asyncio.TimeoutError, discord.HTTPException):
+            return out
+        except (aiohttp.ClientError, asyncio.TimeoutError, discord.HTTPException) as e:
+            _log.warning("Gemini scan error: %r", e)
             return ""
         except Exception:
+            _log.exception("Gemini scan crashed")
             return ""
 
     async def _check_image_attachments(
-        self, message: discord.Message, filter_words: list[str], mode: str = "aggressive"
-    ) -> str | None:
-        """OCR image attachments and run the exact same bypass-resistant
-        blocked-word matcher against the extracted text."""
-        if not filter_words or not message.attachments or not GEMINI_API_KEY:
+        self, message: discord.Message, filter_words: list[str], mode: str = "aggressive", nsfw: bool = False
+    ) -> tuple[str, str] | None:
+        """OCR image attachments: blocked words via the bypass-resistant matcher, and
+        (optionally) nudity/gore. Returns ('word', w) / ('nsfw', category) / None."""
+        if not message.attachments or not GEMINI_API_KEY or not (filter_words or nsfw):
             return None
-
-        blocked_categories = {
-            "NUDITY", "SEXUAL", "GORE", "BLOOD", "GRAPHIC_VIOLENCE", "OTHER_BLOCKED"
-        }
 
         for attachment in message.attachments:
             extracted = await self._ocr_attachment(attachment)
@@ -1249,14 +1256,15 @@ class Filter(commands.Cog):
                 continue
 
             category_match = re.search(r"CATEGORY\s*=\s*([A-Z_]+)", extracted, re.IGNORECASE)
-            if category_match and category_match.group(1).upper() in blocked_categories:
-                return category_match.group(1).upper()
+            if nsfw and category_match and category_match.group(1).upper() in self.NSFW_CATEGORIES:
+                return "nsfw", category_match.group(1).upper()
 
-            text_match = re.search(r"TEXT\s*=\s*(.*)$", extracted, re.IGNORECASE | re.DOTALL)
-            visible_text = text_match.group(1).strip() if text_match else extracted
-            matched = find_filter_match(visible_text, filter_words, mode)
-            if matched:
-                return matched
+            if filter_words:
+                text_match = re.search(r"TEXT\s*=\s*(.*)$", extracted, re.IGNORECASE | re.DOTALL)
+                visible_text = text_match.group(1).strip() if text_match else extracted
+                matched = find_filter_match(visible_text, filter_words, mode)
+                if matched:
+                    return "word", matched
 
         return None
 
@@ -1311,16 +1319,20 @@ class Filter(commands.Cog):
         except Exception:
             return b""
 
-    async def _check_gifs(self, message: discord.Message, words: list[str], mode: str, use_ocr: bool) -> str | None:
+    NSFW_CATEGORIES = {"NUDITY", "SEXUAL", "GORE", "BLOOD", "GRAPHIC_VIOLENCE", "OTHER_BLOCKED"}
+
+    async def _check_gifs(self, message: discord.Message, words: list[str], mode: str,
+                          use_ocr: bool, nsfw: bool = False) -> tuple[str, str] | None:
+        """Returns ('word', matched_word) or ('nsfw', category) or None."""
         texts: list[str] = []
-        gif_urls: list[str] = []
+        sources: list[tuple[str, str]] = []  # (kind, url) with kind in video / gif / image
 
         for a in message.attachments:
             if a.filename.lower().endswith(".gif") or (a.content_type or "").lower() == "image/gif":
                 texts.append(re.sub(r"[-_.]+", " ", a.filename))
                 if getattr(a, "description", None):
                     texts.append(a.description)
-                gif_urls.append(a.url)
+                sources.append(("gif", a.url))
 
         for e in message.embeds:
             is_gif = e.type == "gifv" or any(h in (e.url or "") for h in ("tenor.com", "giphy.com", "klipy.com", "gfycat.com")) \
@@ -1330,41 +1342,51 @@ class Filter(commands.Cog):
             for part in (e.title, e.description, e.author.name if e.author else None):
                 if part:
                     texts.append(part)
-            for u in (e.url, getattr(e.thumbnail, "url", None), getattr(e.video, "url", None), getattr(e.image, "url", None)):
+            video = getattr(e.video, "url", None)
+            thumb = getattr(e.thumbnail, "url", None) or getattr(e.image, "url", None)
+            for u in (e.url, thumb, video):
                 if u:
                     texts.append(self._slug_text(u))
-            thumb = getattr(e.thumbnail, "url", None) or getattr(e.image, "url", None)
-            if thumb:
-                gif_urls.append(thumb)
+            if video:
+                sources.append(("video", video))      # the real moving picture (mp4)
+            elif thumb:
+                sources.append(("gif" if ".gif" in thumb.lower() else "image", thumb))
 
-        # GIF links pasted as plain text (the embed may not exist yet)
         for u in re.findall(r"https?://\S+", message.content or ""):
             if any(h in u.lower() for h in self.GIF_HOSTS):
                 texts.append(self._slug_text(u))
 
-        for t in texts:
-            hit = find_filter_match(t, words, mode)
-            if hit:
-                return hit
+        if words:
+            for t in texts:
+                hit = find_filter_match(t, words, mode)
+                if hit:
+                    return "word", hit
 
-        if use_ocr and GEMINI_API_KEY and gif_urls:
-            for url in gif_urls[:2]:
-                data = await self._download(url)
-                if not data:
-                    continue
-                if data[:3] == b"GIF":
-                    frames = await self._gif_frames(data)
-                    mimes = ["image/png"] * len(frames)
-                else:
-                    frames, mimes = [data], ["image/jpeg" if data[:2] == b"\xff\xd8" else "image/png"]
-                for img, mime in zip(frames, mimes):
-                    out = await self._ocr_bytes(img, mime)
-                    if not out:
-                        continue
-                    m = re.search(r"TEXT\s*=\s*(.*)$", out, re.IGNORECASE | re.DOTALL)
-                    hit = find_filter_match((m.group(1) if m else out).strip(), words, mode)
-                    if hit:
-                        return hit
+        if not (GEMINI_API_KEY and sources and (nsfw or (use_ocr and words))):
+            return None
+
+        for kind, url in sources[:2]:
+            data = await self._download(url)
+            if not data:
+                _log.warning("GIF scan: could not download %s", url.split("?")[0][:120])
+                continue
+            if kind == "video" or data[4:8] == b"ftyp":
+                items = [(data, "video/mp4")]
+            elif data[:3] == b"GIF":
+                items = [(f, "image/png") for f in await self._gif_frames(data)]
+            else:
+                items = [(data, "image/jpeg" if data[:2] == b"\xff\xd8" else "image/png")]
+            out = await self._ocr_multi(items)
+            if not out:
+                continue
+            cat = re.search(r"CATEGORY\s*=\s*([A-Z_]+)", out, re.IGNORECASE)
+            if nsfw and cat and cat.group(1).upper() in self.NSFW_CATEGORIES:
+                return "nsfw", cat.group(1).upper()
+            if use_ocr and words:
+                m = re.search(r"TEXT\s*=\s*(.*)$", out, re.IGNORECASE | re.DOTALL)
+                hit = find_filter_match((m.group(1) if m else out).strip(), words, mode)
+                if hit:
+                    return "word", hit
         return None
 
     async def _check_message(self, message: discord.Message) -> bool:
@@ -1373,11 +1395,12 @@ class Filter(commands.Cog):
         Returns True if the message was actioned."""
         if message.author.bot or message.guild is None:
             return False
-        if isinstance(message.author, discord.Member) and message.author.guild_permissions.manage_messages:
-            return False  # don't filter staff
+        config = await db.get_filter_config(message.guild.id)
+        if isinstance(message.author, discord.Member) and message.author.guild_permissions.manage_messages \
+                and not self._cfg(config, "scan_staff", 0):
+            return False  # don't filter staff (turn on `filter set scan_staff on` to test with your own account)
         # Image-only messages have no message.content, so do not return early.
         # We still need to inspect their attachments for OCR.
-        config = await db.get_filter_config(message.guild.id)
         if await self._is_exempt(message):
             return False
 
@@ -1401,20 +1424,28 @@ class Filter(commands.Cog):
             await self._apply_action(message, "using a blocked word", a, m)
             return True
 
-        # GIFs: file names, embed titles/tags and Tenor/Giphy link slugs, then frames.
-        if words and self._cfg(config, "gif_scan", 1):
-            gif_match = await self._check_gifs(message, words, mode, bool(self._cfg(config, "gif_ocr", 1)))
-            if gif_match:
-                a, m = punish_for(gif_match)
-                await self._apply_action(message, "a blocked word in a GIF", a, m)
-                return True
+        # GIFs: names/titles/tags/link slugs, then the actual frames (words + nudity).
+        if self._cfg(config, "gif_scan", 1):
+            nsfw_on = bool(self._cfg(config, "gif_nsfw", 1))
+            if words or nsfw_on:
+                gif = await self._check_gifs(message, words, mode, bool(self._cfg(config, "gif_ocr", 1)), nsfw_on)
+                if gif and gif[0] == "word":
+                    a, m = punish_for(gif[1])
+                    await self._apply_action(message, "a blocked word in a GIF", a, m)
+                    return True
+                if gif and gif[0] == "nsfw":
+                    await self._apply_action(message, "explicit content in a GIF", self._cfg(config, "nsfw_action", "delete"), minutes)
+                    return True
 
         # Then inspect image attachments. This catches blocked words rendered
         # inside screenshots, memes, photos, GIFs, etc. when OCR can read them.
-        image_match = await self._check_image_attachments(message, words, mode)
-        if image_match:
-            a, m = punish_for(image_match)
+        image_match = await self._check_image_attachments(message, words, mode, bool(self._cfg(config, "gif_nsfw", 1)))
+        if image_match and image_match[0] == "word":
+            a, m = punish_for(image_match[1])
             await self._apply_action(message, "a blocked word in an image", a, m)
+            return True
+        if image_match and image_match[0] == "nsfw":
+            await self._apply_action(message, "explicit content in an image", self._cfg(config, "nsfw_action", "delete"), minutes)
             return True
 
         if config["invites"] and message.content:
