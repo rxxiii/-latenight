@@ -22,6 +22,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from database import db
+from cogs import style
 
 _log = logging.getLogger("bleedclone")
 
@@ -339,7 +340,7 @@ class Vault(commands.Cog):
         except discord.HTTPException:
             return await ctx.send("I can't post in that channel.")
         await db.set_verify_config(ctx.guild.id, channel_id=channel.id, message_id=msg.id, role_id=role.id, enabled=1)
-        await ctx.send(f"✅ Verification set up in {channel.mention} → gives {role.mention}. "
+        await style.ok(ctx, f"Verification set up in {channel.mention} → gives {role.mention}. "
                        f"Tip: hide your other channels from @everyone and show them to {role.mention}, "
                        f"and set `verify unverified @role` if you use an unverified role.")
 
@@ -357,33 +358,33 @@ class Vault(commands.Cog):
             await msg.edit(embed=discord.Embed(title=title[:256], description=description[:4000], color=discord.Color.green()))
         except (discord.HTTPException, AttributeError):
             pass
-        await ctx.send("✅ Verification message updated.")
+        await style.ok(ctx, "Verification message updated.")
 
     @verify.command(name="unverified", description="Role given to new members until they verify (omit to disable).")
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(role="Unverified role, or leave empty to turn off")
     async def verify_unverified(self, ctx: commands.Context, role: Optional[discord.Role] = None):
         await db.set_verify_config(ctx.guild.id, unverified_role_id=role.id if role else None)
-        await ctx.send(f"✅ New members get {role.mention} until they verify." if role else "✅ Unverified role disabled.")
+        await style.ok(ctx, f"New members get {role.mention} until they verify." if role else "Unverified role disabled.")
 
     @verify.command(name="log", description="Channel that records verifications and refusals (omit to disable).")
     @commands.has_permissions(manage_guild=True)
     async def verify_log(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
         await db.set_verify_config(ctx.guild.id, log_channel_id=channel.id if channel else None)
-        await ctx.send(f"✅ Verification log → {channel.mention}" if channel else "✅ Verification log disabled.")
+        await style.ok(ctx, f"Verification log → {channel.mention}" if channel else "Verification log disabled.")
 
     @verify.command(name="minage", description="Minimum account age (days) required to verify. 0 = off.")
     @commands.has_permissions(manage_guild=True)
     async def verify_minage(self, ctx: commands.Context, days: app_commands.Range[int, 0, 365]):
         await db.set_verify_config(ctx.guild.id, min_age_days=days)
-        await ctx.send(f"✅ Accounts younger than **{days} days** can't verify." if days else "✅ Account-age check off.")
+        await style.ok(ctx, f"Accounts younger than **{days} days** can't verify." if days else "Account-age check off.")
 
     @verify.command(name="captcha", description="Require a captcha code (on) or just a button press (off, default).")
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(state="on or off")
     async def verify_captcha(self, ctx: commands.Context, state: bool):
         await db.set_verify_config(ctx.guild.id, captcha=int(state))
-        await ctx.send("✅ Members must solve a captcha code." if state else "✅ Verification is now just a button press — no code to type.")
+        await style.ok(ctx, "Members must solve a captcha code." if state else "Verification is now just a button press — no code to type.")
 
     @verify.command(name="manual", description="Verify a member without the captcha.")
     @commands.has_permissions(manage_roles=True)
@@ -399,13 +400,13 @@ class Vault(commands.Cog):
                 await member.remove_roles(unv)
         except discord.HTTPException:
             return await ctx.send("I couldn't change their roles (check my role position).")
-        await ctx.send(f"✅ Verified {member.mention}.")
+        await style.ok(ctx, f"Verified {member.mention}.")
 
     @verify.command(name="off", description="Turn verification off and remove its settings.")
     @commands.has_permissions(manage_guild=True)
     async def verify_off(self, ctx: commands.Context):
         await db.delete_verify_config(ctx.guild.id)
-        await ctx.send("✅ Verification turned off. (The old button message will say it isn't set up.)")
+        await style.ok(ctx, "Verification turned off. (The old button message will say it isn't set up.)")
 
     @verify.command(name="config", description="Show the verification settings.")
     @commands.has_permissions(manage_guild=True)
@@ -444,7 +445,7 @@ class Vault(commands.Cog):
     @commands.has_permissions(manage_guild=True)
     async def verify_blacklist_remove(self, ctx: commands.Context, user: discord.User):
         n = await db.verify_blacklist_remove(ctx.guild.id, user.id)
-        await ctx.send("✅ Removed." if n else "They weren't blacklisted.")
+        await style.ok(ctx, "Removed." if n else "They weren't blacklisted.")
 
     # ======================================================================
     # backups
@@ -526,7 +527,7 @@ class Vault(commands.Cog):
             return await ctx.send(f"You already have {MAX_BACKUPS} manual backups — delete one with `backup delete <id>`.")
         async with ctx.typing():
             bid = await self._create_backup(ctx.guild, (name or "manual")[:60])
-        await ctx.send(f"✅ Backup **#{bid}** saved. Restore it any time with `backup restore {bid}`.")
+        await style.ok(ctx, f"Backup **#{bid}** saved. Restore it any time with `backup restore {bid}`.")
 
     @backup.command(name="list", description="Show this server's backups.")
     @commands.check(_is_admin)
@@ -562,7 +563,7 @@ class Vault(commands.Cog):
     @app_commands.describe(hours="1-168, or 0 to turn off")
     async def backup_auto(self, ctx: commands.Context, hours: app_commands.Range[int, 0, 168]):
         await db.set_backup_settings(ctx.guild.id, auto_hours=hours, last_auto=0)
-        await ctx.send(f"✅ Auto-backup every **{hours}h** (keeps the newest 5)." if hours else "✅ Auto-backup off.")
+        await style.ok(ctx, f"Auto-backup every **{hours}h** (keeps the newest 5)." if hours else "Auto-backup off.")
 
     @backup.command(name="restore", description="Re-create missing roles/channels and restore member roles from a backup.")
     @commands.check(_is_admin)
@@ -715,7 +716,7 @@ class Vault(commands.Cog):
             await channel.send(embed=embed, view=NotifyButtonView(self))
         except discord.HTTPException:
             return await ctx.send("I can't post in that channel.")
-        await ctx.send(f"✅ Opt-in button posted in {channel.mention}.")
+        await style.ok(ctx, f"Opt-in button posted in {channel.mention}.")
 
     @notify.command(name="list", description="Show who is on the opt-in notify list.")
     @commands.check(_is_admin)
@@ -769,7 +770,7 @@ class Vault(commands.Cog):
         if user.id not in await db.notify_list(ctx.guild.id):
             return await ctx.send("They aren't on the list.")
         await db.notify_toggle(ctx.guild.id, user.id)
-        await ctx.send("✅ Removed.")
+        await style.ok(ctx, "Removed.")
 
     @notify.command(name="count", description="How many members are on the notify list.")
     @commands.check(_is_admin)
@@ -813,7 +814,7 @@ class Vault(commands.Cog):
                 if not isinstance(e, (discord.Forbidden, discord.NotFound)):
                     _log.warning("notify send: could not DM %s: %r", uid, e)
             await asyncio.sleep(2)
-        await ctx.send(f"✅ Sent **{sent}**; **{failed}** couldn't be messaged (DMs closed or account gone)"
+        await style.ok(ctx, f"Sent **{sent}**; **{failed}** couldn't be messaged (DMs closed or account gone)"
                        + (f"; {skipped} skipped (bots)." if skipped else "."))
 
     @commands.Cog.listener("on_message")

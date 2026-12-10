@@ -17,6 +17,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from database import db
+from cogs import style
 
 # Matches discord.gg, discord.com/invite, discordapp.com/invite, and the
 # dsc.gg shortlink domain. We strip ALL whitespace from the message before
@@ -823,7 +824,7 @@ class Filter(commands.Cog):
             fields["timeout_minutes"] = minutes
         await db.set_filter_config(ctx.guild.id, **fields)
         extra = f" ({minutes} min timeout)" if minutes else ""
-        await ctx.send(f"✅ Default punishment for filtered words: `{describe_actions(acts)}`{extra}.")
+        await style.ok(ctx, f"Default punishment for filtered words: `{describe_actions(acts)}`{extra}.")
 
     @filter_group.command(with_app_command=False, name="wordpunish", description="set a different punishment for one specific filtered word", extras={"order": 5, "example": "filter wordpunish badword ban", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
@@ -834,13 +835,13 @@ class Filter(commands.Cog):
             return await ctx.send("That word isn't on this server's list. Add it first with `filter add`.")
         if actions.strip().lower() in ("default", "reset", "clear", "none"):
             await db.clear_word_action(ctx.guild.id, word)
-            return await ctx.send(f"✅ `{word}` now uses the server default punishment.")
+            return await style.ok(ctx, f"`{word}` now uses the server default punishment.")
         parsed = self._split_actions(actions)
         if not parsed:
             return await ctx.send(f"Pick from: {', '.join(f'`{a}`' for a in FILTER_ACTIONS)} (combine with `+`), or `default`.")
         acts, minutes = parsed
         await db.set_word_action(ctx.guild.id, word, acts, minutes)
-        await ctx.send(f"✅ Saying `{word}` now results in `{describe_actions(acts)}`" + (f" ({minutes} min)." if minutes else "."))
+        await style.ok(ctx, f"Saying `{word}` now results in `{describe_actions(acts)}`" + (f" ({minutes} min)." if minutes else "."))
 
     @filter_group.command(with_app_command=False, name="gifs", description="turn GIF scanning for filtered words on or off", extras={"order": 6, "example": "filter gifs on", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
@@ -1085,7 +1086,7 @@ class Filter(commands.Cog):
 
         await db.set_filter_config(ctx.guild.id, **{column: stored})
         shown = describe_actions(stored) if kind == "actions" else value.strip()
-        await ctx.send(f"✅ `{option}` set to **{shown}**.")
+        await style.ok(ctx, f"`{option}` set to **{shown}**.")
 
     @filter_group.group(with_app_command=False, name="exempt", hidden=True, invoke_without_command=True, description="Channels/roles the filter ignores.")
     @commands.has_permissions(manage_guild=True)
@@ -1117,7 +1118,7 @@ class Filter(commands.Cog):
             spam_action="warn", word_action="timeout", invite_action="timeout", timeout_minutes=5,
             match_mode="aggressive", use_global_words=0, gif_scan=1, gif_ocr=1,
         )
-        await ctx.send("✅ Filter limits and actions reset to defaults (blocked words and exemptions were kept).")
+        await style.ok(ctx, "Filter limits and actions reset to defaults (blocked words and exemptions were kept).")
 
     @filter_group.command(with_app_command=False, name="scan", hidden=True, description="Re-check recent messages in this channel against the current filter.")
     @commands.has_permissions(manage_messages=True)

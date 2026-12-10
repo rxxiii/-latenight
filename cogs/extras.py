@@ -13,6 +13,7 @@ import discord
 from discord.ext import commands, tasks
 
 from database import db
+from cogs import style
 
 COLOR = 0x2B2D31
 ATOM = "{http://www.w3.org/2005/Atom}"
@@ -47,8 +48,8 @@ class AutoModNative(commands.Cog):
                 trigger=trigger, actions=actions, enabled=True, reason=f"{ctx.author}: automod",
             )
         except discord.HTTPException as e:
-            return await ctx.send(f"❌ Discord refused: {e}")
-        await ctx.send(f"✅ Created AutoMod rule **{rule.name}** (`{rule.id}`).")
+            return await style.err(ctx, f"Discord refused: {e}")
+        await style.ok(ctx, f"Created AutoMod rule **{rule.name}** (`{rule.id}`).")
 
     @commands.group(name="automod", invoke_without_command=True)
     @commands.has_permissions(manage_guild=True)
@@ -61,7 +62,7 @@ class AutoModNative(commands.Cog):
         try:
             rules = await ctx.guild.fetch_automod_rules()
         except discord.HTTPException as e:
-            return await ctx.send(f"❌ Couldn't load rules: {e}")
+            return await style.err(ctx, f"Couldn't load rules: {e}")
         if not rules:
             return await ctx.send("No AutoMod rules yet. Try `automod keyword <name> word1, word2`.")
         lines = [f"{'🟢' if r.enabled else '🔴'} `{r.id}` **{r.name}** — {r.trigger.type.name}" for r in rules]
@@ -141,8 +142,8 @@ class AutoModNative(commands.Cog):
             else:
                 return await ctx.send("Use: `enable`, `disable`, `name <text>`, or `words <a, b>`.")
         except discord.HTTPException as e:
-            return await ctx.send(f"❌ Discord refused: {e}")
-        await ctx.send("✅ Rule updated.")
+            return await style.err(ctx, f"Discord refused: {e}")
+        await style.ok(ctx, "Rule updated.")
 
     @automod.command(name="log")
     @commands.bot_has_permissions(manage_guild=True)
@@ -157,7 +158,7 @@ class AutoModNative(commands.Cog):
                 done += 1
             except discord.HTTPException:
                 pass
-        await ctx.send(f"✅ Alerts for **{done}** rule(s) will go to {channel.mention}.")
+        await style.ok(ctx, f"Alerts for **{done}** rule(s) will go to {channel.mention}.")
 
     @automod.command(name="remove", aliases=["delete"])
     @commands.bot_has_permissions(manage_guild=True)
@@ -242,7 +243,7 @@ class Feeds(commands.Cog):
         url = f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}"
         if not await db.feed_add(ctx.guild.id, channel.id, "youtube", url):
             return await ctx.send("That feed already exists in that channel.")
-        await ctx.send(f"✅ New uploads from `{cid}` will be posted in {channel.mention}.")
+        await style.ok(ctx, f"New uploads from `{cid}` will be posted in {channel.mention}.")
 
     @feed.command(name="reddit")
     async def feed_reddit(self, ctx: commands.Context, channel: discord.TextChannel, subreddit: str):
@@ -252,7 +253,7 @@ class Feeds(commands.Cog):
         url = f"https://www.reddit.com/r/{sub}/new/.rss"
         if not await db.feed_add(ctx.guild.id, channel.id, "reddit", url):
             return await ctx.send("That feed already exists in that channel.")
-        await ctx.send(f"✅ New posts from **r/{sub}** will be posted in {channel.mention}.")
+        await style.ok(ctx, f"New posts from **r/{sub}** will be posted in {channel.mention}.")
 
     @feed.command(name="list")
     async def feed_list(self, ctx: commands.Context):

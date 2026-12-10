@@ -14,6 +14,8 @@ import aiohttp
 import discord
 from discord.ext import commands
 
+from cogs import style
+
 from database import db
 from cogs.fakeperms import fake_or_real_permission
 
@@ -94,7 +96,7 @@ class ModerationPlus(commands.Cog):
         overwrite = channel.overwrites_for(ctx.guild.default_role)
         overwrite.view_channel = None if visible else False
         await channel.set_permissions(ctx.guild.default_role, overwrite=overwrite, reason=f"{ctx.author}: {'unhide' if visible else 'hide'}")
-        await ctx.send(f"{'👁️ Unhid' if visible else '🙈 Hid'} {channel.mention} {'for' if visible else 'from'} @everyone.")
+        await style.ok(ctx, f"{'Unhid' if visible else 'Hid'} {channel.mention} {'for' if visible else 'from'} @everyone.")
 
     @commands.command(name="hide")
     @commands.has_permissions(manage_channels=True)
@@ -117,7 +119,7 @@ class ModerationPlus(commands.Cog):
         """Set (or clear, with no text) a channel's topic."""
         channel = channel or ctx.channel
         await channel.edit(topic=text, reason=f"{ctx.author}: topic")
-        await ctx.send(f"✅ Topic for {channel.mention} {'updated' if text else 'cleared'}.")
+        await style.ok(ctx, f"Topic for {channel.mention} {'updated' if text else 'cleared'}.")
 
     # ---------- voice ----------
 
@@ -132,7 +134,7 @@ class ModerationPlus(commands.Cog):
         if member.voice is None:
             return await ctx.send(f"{member.display_name} isn't in a voice channel.")
         await member.move_to(target, reason=f"{ctx.author}: drag")
-        await ctx.send(f"✅ Moved {member.mention} to {target.mention}.")
+        await style.ok(ctx, f"Moved {member.mention} to {target.mention}.")
 
     @commands.command(name="moveall")
     @commands.has_permissions(move_members=True)
@@ -146,7 +148,7 @@ class ModerationPlus(commands.Cog):
                 moved += 1
             except discord.HTTPException:
                 pass
-        await ctx.send(f"✅ Moved {moved} member(s) to {target.mention}.")
+        await style.ok(ctx, f"Moved {moved} member(s) to {target.mention}.")
 
     @commands.command(name="deport")
     @commands.has_permissions(move_members=True)
@@ -156,7 +158,7 @@ class ModerationPlus(commands.Cog):
         if member.voice is None:
             return await ctx.send(f"{member.display_name} isn't in a voice channel.")
         await member.move_to(None, reason=f"{ctx.author}: deport")
-        await ctx.send(f"✅ Disconnected {member.mention} from voice.")
+        await style.ok(ctx, f"Disconnected {member.mention} from voice.")
 
     # ---------- records / safety ----------
 
@@ -205,7 +207,7 @@ class ModerationPlus(commands.Cog):
     async def hbclear(self, ctx: commands.Context):
         """Forget every hardban (users stay banned until you unban them)."""
         removed = await db.clear_hardbans(ctx.guild.id)
-        await ctx.send(f"✅ Cleared {removed} hardban record(s). Those users are still banned — use `unban <id>` to lift them.")
+        await style.ok(ctx, f"Cleared {removed} hardban record(s). Those users are still banned — use `unban <id>` to lift them.")
 
     @commands.command(name="untimeoutall")
     @commands.has_permissions(moderate_members=True)
@@ -221,14 +223,14 @@ class ModerationPlus(commands.Cog):
                     count += 1
                 except discord.HTTPException:
                     pass
-        await ctx.send(f"✅ Removed {count} timeout(s).")
+        await style.ok(ctx, f"Removed {count} timeout(s).")
 
     @commands.command(name="setme")
     @commands.has_permissions(manage_guild=True)
     async def setme(self, ctx: commands.Context, *, name: str = None):
         """Change the bot's nickname in this server (blank resets it)."""
         await ctx.guild.me.edit(nick=name)
-        await ctx.send("✅ Nickname updated.")
+        await style.ok(ctx, "Nickname updated.")
 
     # ---------- tags ----------
 
@@ -245,14 +247,14 @@ class ModerationPlus(commands.Cog):
     async def tag_add(self, ctx: commands.Context, name: str, *, content: str):
         """Save a snippet (quote the name if it has spaces)."""
         await db.set_tag(ctx.guild.id, name, content[:1900], ctx.author.id)
-        await ctx.send(f"✅ Saved tag `{name.lower()}`.")
+        await style.ok(ctx, f"Saved tag `{name.lower()}`.")
 
     @tag.command(name="del", aliases=["delete", "remove"])
     @commands.has_permissions(manage_messages=True)
     async def tag_del(self, ctx: commands.Context, *, name: str):
         """Delete a snippet."""
         removed = await db.delete_tag(ctx.guild.id, name.strip())
-        await ctx.send("✅ Deleted." if removed else f"No tag called `{name}`.")
+        await style.ok(ctx, "Deleted.") if removed else await ctx.send(f"No tag called `{name}`.")
 
     @tag.command(name="list")
     async def tag_list(self, ctx: commands.Context):
@@ -293,8 +295,8 @@ class ModerationPlus(commands.Cog):
         try:
             created = await ctx.guild.create_custom_emoji(name=name[:32], image=data, reason=f"{ctx.author}: emoji add")
         except discord.HTTPException as exc:
-            return await ctx.send(f"❌ Discord refused: {exc}")
-        await ctx.send(f"✅ Added {created} as `{created.name}`.")
+            return await style.err(ctx, f"Discord refused: {exc}")
+        await style.ok(ctx, f"Added {created} as `{created.name}`.")
 
     @emoji.command(name="remove", aliases=["delete"])
     @commands.has_permissions(manage_expressions=True)
@@ -304,7 +306,7 @@ class ModerationPlus(commands.Cog):
         if emoji.guild_id != ctx.guild.id:
             return await ctx.send("That emoji isn't from this server.")
         await emoji.delete(reason=f"{ctx.author}: emoji remove")
-        await ctx.send(f"✅ Deleted `{emoji.name}`.")
+        await style.ok(ctx, f"Deleted `{emoji.name}`.")
 
     @emoji.command(name="info")
     async def emoji_info(self, ctx: commands.Context, emoji: discord.Emoji):

@@ -20,6 +20,7 @@ SPOTIFY_PLAYLIST_RE = re.compile(r"open\.spotify\.com/playlist/([a-zA-Z0-9]+)")
 SPOTIFY_ALBUM_RE = re.compile(r"open\.spotify\.com/album/([a-zA-Z0-9]+)")
 
 import logging
+from cogs import style
 _log = logging.getLogger("bleedclone")
 
 YDL_OPTS = {
@@ -697,7 +698,7 @@ class Music(commands.Cog):
         try:
             await self._connect(ctx)
         except (discord.ClientException, asyncio.TimeoutError, discord.Forbidden) as exc:
-            return await ctx.send(f"❌ Couldn't join your voice channel: {exc or 'timed out'}")
+            return await style.err(ctx, f"Couldn't join your voice channel: {exc or 'timed out'}")
 
         if "open.spotify.com" in query:
             queries = await self._resolve_spotify(query)
@@ -734,10 +735,10 @@ class Music(commands.Cog):
             if added and not single:
                 await ctx.send(f"Queued {len(added)} track(s), but I had to stop: {exc}")
             else:
-                await ctx.send(f"❌ {exc}")
+                await style.err(ctx, f"{exc}")
             return
         except Exception as exc:
-            return await ctx.send(f"❌ Search failed: {str(exc)[:200]}")
+            return await style.err(ctx, f"Search failed: {str(exc)[:200]}")
 
         if not added:
             return await ctx.send("Couldn't find anything to play for that.")

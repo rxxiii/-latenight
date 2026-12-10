@@ -22,6 +22,8 @@ import aiohttp
 import discord
 from discord.ext import commands
 
+from cogs import style
+
 from database import db
 from cogs.fakeperms import fake_or_real_permission
 from cogs.moderation import hierarchy_ok, parse_duration
@@ -184,14 +186,14 @@ class ModerationCases(commands.Cog):
     async def case_add(self, ctx: commands.Context, user: discord.User, action: str, *, reason: str = "No reason provided"):
         """Manually record a case: case add @user <action> [reason]"""
         n = await db.case_add(ctx.guild.id, user.id, ctx.author.id, action.lower()[:20], reason)
-        await ctx.send(f"📝 Created case **#{n}**.")
+        await style.ok(ctx, f"Created case **#{n}**.")
 
     @case.command(name="edit")
     async def case_edit(self, ctx: commands.Context, number: int, *, reason: str):
         if not await db.case_get(ctx.guild.id, number):
             return await ctx.send("Case not found.")
         await db.case_update_reason(ctx.guild.id, number, reason)
-        await ctx.send(f"✅ Updated case **#{number}**.")
+        await style.ok(ctx, f"Updated case **#{number}**.")
 
     @case.command(name="remove", aliases=["delete"])
     @commands.has_permissions(manage_guild=True)
@@ -199,13 +201,13 @@ class ModerationCases(commands.Cog):
         if not await db.case_get(ctx.guild.id, number):
             return await ctx.send("Case not found.")
         await db.case_remove(ctx.guild.id, number)
-        await ctx.send(f"🗑️ Removed case **#{number}**.")
+        await style.ok(ctx, f"Removed case **#{number}**.")
 
     @case.command(name="reset")
     @commands.has_permissions(administrator=True)
     async def case_reset(self, ctx: commands.Context):
         await db.case_reset(ctx.guild.id)
-        await ctx.send("All cases deleted.")
+        await style.ok(ctx, "All cases deleted.")
 
     @commands.command(name="cases")
     @fake_or_real_permission("moderate_members")
@@ -242,7 +244,7 @@ class ModerationCases(commands.Cog):
         if not c:
             return await ctx.send("Case not found.")
         await db.case_update_reason(ctx.guild.id, c["case_no"], text)
-        await ctx.send(f"✅ Updated reason for case **#{c['case_no']}**.")
+        await style.ok(ctx, f"Updated reason for case **#{c['case_no']}**.")
 
     # ---------- proof ----------
 
@@ -261,7 +263,7 @@ class ModerationCases(commands.Cog):
             return await ctx.send("Give a URL or attach a file.")
         for u in urls:
             await db.proof_add(ctx.guild.id, case, u)
-        await ctx.send(f"📎 Added {len(urls)} proof item(s) to case **#{case}**.")
+        await style.ok(ctx, f"Added {len(urls)} proof item(s) to case **#{case}**.")
 
     @proof.command(name="list")
     async def proof_list(self, ctx: commands.Context, case: int):
@@ -273,7 +275,7 @@ class ModerationCases(commands.Cog):
     @proof.command(name="remove", aliases=["delete"])
     async def proof_remove(self, ctx: commands.Context, case: int, index: int):
         ok = await db.proof_remove(ctx.guild.id, case, index)
-        await ctx.send("🗑️ Removed." if ok else "No such proof item.")
+        await style.ok(ctx, "Removed.") if ok else await ctx.send("No such proof item.")
 
     # ---------- warn escalation ----------
 
@@ -392,8 +394,8 @@ class ModerationCases(commands.Cog):
         try:
             await member.add_roles(*roles, reason=f"{ctx.author}: role restore")
         except discord.HTTPException as e:
-            return await ctx.send(f"❌ Discord refused: {e}")
-        await ctx.send(f"✅ Restored {len(roles)} role(s) to **{member.display_name}**.", allowed_mentions=discord.AllowedMentions.none())
+            return await style.err(ctx, f"Discord refused: {e}")
+        await style.ok(ctx, f"Restored {len(roles)} role(s) to **{member.display_name}**.")
 
     # ---------- stickers ----------
 
@@ -423,8 +425,8 @@ class ModerationCases(commands.Cog):
                 file=discord.File(io.BytesIO(data), filename="sticker.png"), reason=f"{ctx.author}: sticker add",
             )
         except discord.HTTPException as e:
-            return await ctx.send(f"❌ Discord refused: {e}")
-        await ctx.send(f"✅ Added sticker **{created.name}**.")
+            return await style.err(ctx, f"Discord refused: {e}")
+        await style.ok(ctx, f"Added sticker **{created.name}**.")
 
     @sticker.command(name="remove", aliases=["delete"])
     @commands.has_permissions(manage_expressions=True)
@@ -434,7 +436,7 @@ class ModerationCases(commands.Cog):
         if not st:
             return await ctx.send("No sticker with that name.")
         await st.delete(reason=f"{ctx.author}: sticker remove")
-        await ctx.send(f"🗑️ Deleted sticker **{st.name}**.")
+        await style.ok(ctx, f"Deleted sticker **{st.name}**.")
 
     @sticker.command(name="list")
     async def sticker_list(self, ctx: commands.Context):
@@ -484,7 +486,7 @@ class ModerationCases(commands.Cog):
                 added += 1
             except discord.HTTPException:
                 break
-        await ctx.send(f"✅ Added **{added}/{len(found)}** emoji.")
+        await style.ok(ctx, f"Added **{added}/{len(found)}** emoji.")
 
     @commands.command(name="emojicleanduplicates", hidden=True)
     @commands.has_permissions(manage_expressions=True)
@@ -507,7 +509,7 @@ class ModerationCases(commands.Cog):
                         pass
                 else:
                     seen[h] = e
-        await ctx.send(f"🧹 Removed **{removed}** duplicate emoji.")
+        await style.ok(ctx, f"Removed **{removed}** duplicate emoji.")
 
     # ---------- extra purge filters ----------
 

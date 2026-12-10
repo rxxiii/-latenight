@@ -3,6 +3,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from database import db
+from cogs import style
 
 VM_INTERFACE_PREFIX = "vm_"
 
@@ -157,7 +158,7 @@ class VoiceMaster(commands.Cog):
             inline=False,
         )
         await interface_channel.send(embed=embed, view=VoiceMasterInterfaceView())
-        await ctx.send(f"✅ VoiceMaster set up! Join {join_channel.mention} to get your own channel. Controls are in {interface_channel.mention}.")
+        await style.ok(ctx, f"VoiceMaster set up! Join {join_channel.mention} to get your own channel. Controls are in {interface_channel.mention}.")
 
     @voicemaster.command(name="category", description="Set which category new voice channels are created under.")
     @commands.has_permissions(manage_guild=True)

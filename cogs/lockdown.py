@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from database import db
+from cogs import style
 
 
 class NotPermitted(commands.CheckFailure):
@@ -42,7 +43,7 @@ class Lockdown(commands.Cog):
     @app_commands.describe(user="User to allow using the bot")
     async def permit_add(self, ctx: commands.Context, user: discord.User):
         await db.permit_add(user.id, int(time.time()))
-        await ctx.send(f"✅ {user.mention} can now use the bot.")
+        await style.ok(ctx, f"{user.mention} can now use the bot.")
 
     @permit.command(name="remove")
     @commands.is_owner()
@@ -75,16 +76,16 @@ class Lockdown(commands.Cog):
             # This also covers the real application owner.
             return await ctx.send(f"ℹ️ {user.mention} already has bot-owner access.")
         await db.coowner_add(user.id, int(time.time()))
-        await ctx.send(f"✅ {user.mention} is now a bot co-owner and has full owner-level access.")
+        await style.ok(ctx, f"{user.mention} is now a bot co-owner and has full owner-level access.")
 
     @coowner.command(name="remove")
     @commands.is_owner()
     @app_commands.describe(user="User to remove from bot co-owner access")
     async def coowner_remove(self, ctx: commands.Context, user: discord.User):
         if await commands.Bot.is_owner(self.bot, user):
-            return await ctx.send("❌ You can't remove the actual Discord application owner.")
+            return await style.err(ctx, "You can't remove the actual Discord application owner.")
         await db.coowner_remove(user.id)
-        await ctx.send(f"✅ {user.mention} is no longer a bot co-owner.")
+        await style.ok(ctx, f"{user.mention} is no longer a bot co-owner.")
 
     @coowner.command(name="list")
     @commands.is_owner()

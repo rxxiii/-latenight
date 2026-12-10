@@ -16,6 +16,7 @@ import discord
 from discord.ext import commands, tasks
 
 from database import db
+from cogs import style
 
 _log = logging.getLogger("bleedclone")
 
@@ -187,7 +188,7 @@ class Community(commands.Cog):
     @commands.has_permissions(manage_guild=True)
     async def invites_bonus(self, ctx: commands.Context, member: discord.Member, amount: int):
         await db.set_bonus_invites(ctx.guild.id, member.id, amount)
-        await ctx.send(f"✅ {member.mention}'s bonus invites set to **{amount}**.")
+        await style.ok(ctx, f"{member.mention}'s bonus invites set to **{amount}**.")
 
     @invites.command(name="log", description="Channel for invite-join announcements (reuses the welcome channel setting).")
     @commands.has_permissions(manage_guild=True)
@@ -225,7 +226,7 @@ class Community(commands.Cog):
     @commands.command(name="delreminder", aliases=["cancelreminder"], description="Cancel a reminder by its ID.")
     async def delreminder(self, ctx: commands.Context, reminder_id: int):
         n = await db.cancel_reminder(ctx.author.id, reminder_id)
-        await ctx.send("✅ Cancelled." if n else "No pending reminder with that ID.")
+        await style.ok(ctx, "Cancelled." if n else "No pending reminder with that ID.")
 
     @tasks.loop(seconds=20)
     async def reminder_loop(self):
@@ -354,7 +355,7 @@ class Community(commands.Cog):
     @commands.has_permissions(manage_guild=True)
     async def suggest_channel(self, ctx: commands.Context, channel: discord.TextChannel):
         await db.set_suggestion_channel(ctx.guild.id, channel.id)
-        await ctx.send(f"✅ Suggestions go to {channel.mention}.")
+        await style.ok(ctx, f"Suggestions go to {channel.mention}.")
 
     @suggest.command(name="approve", aliases=["accept"], description="Mark a suggestion approved.", extras={"perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
@@ -422,7 +423,7 @@ class Community(commands.Cog):
     @birthday.command(name="remove", aliases=["clear"], description="Remove your saved birthday.")
     async def birthday_remove(self, ctx: commands.Context):
         n = await db.remove_birthday(ctx.guild.id, ctx.author.id)
-        await ctx.send("✅ Removed." if n else "You don't have one saved.")
+        await style.ok(ctx, "Removed." if n else "You don't have one saved.")
 
     @birthday.command(name="upcoming", description="Show the next birthdays coming up in this server.")
     async def birthday_upcoming(self, ctx: commands.Context):
@@ -446,13 +447,13 @@ class Community(commands.Cog):
     @commands.has_permissions(manage_guild=True)
     async def birthday_channel(self, ctx: commands.Context, channel: discord.TextChannel):
         await db.set_birthday_config(ctx.guild.id, channel_id=channel.id)
-        await ctx.send(f"✅ Birthdays will be announced in {channel.mention}.")
+        await style.ok(ctx, f"Birthdays will be announced in {channel.mention}.")
 
     @birthday.command(name="role", description="Role given to the birthday member for the day (optional).", extras={"perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def birthday_role(self, ctx: commands.Context, role: Optional[discord.Role] = None):
         await db.set_birthday_config(ctx.guild.id, role_id=role.id if role else None)
-        await ctx.send(f"✅ {role.mention} will be given on someone's birthday." if role else "✅ Birthday role disabled.")
+        await style.ok(ctx, f"{role.mention} will be given on someone's birthday." if role else "Birthday role disabled.")
 
     @tasks.loop(hours=1)
     async def birthday_loop(self):

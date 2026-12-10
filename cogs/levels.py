@@ -19,6 +19,7 @@ import discord
 from discord.ext import commands, tasks
 
 from database import db
+from cogs import style
 
 COLOR = 0x2B2D31
 
@@ -271,7 +272,7 @@ class Levels(commands.Cog):
                 await db.set_level_config(ctx.guild.id, announce_channel_id=channel.id)
         else:  # message
             await db.set_level_config(ctx.guild.id, message=value[:500])
-        await ctx.send(f"✅ `{option}` updated.")
+        await style.ok(ctx, f"`{option}` updated.")
 
     async def _xp_edit(self, ctx, member: discord.Member, amount: int, kind: str, mode: str):
         kind = "voice" if kind.lower() in ("voice", "vc") else "text"
@@ -281,7 +282,7 @@ class Levels(commands.Cog):
             await db.add_xp(ctx.guild.id, member.id, kind, amount if mode == "add" else -amount)
         new = await db.get_xp(ctx.guild.id, member.id, kind)
         await self._apply_level_roles(member, level_for(new))
-        await ctx.send(f"✅ {member.display_name} now has **{new:,}** {kind} XP (level {level_for(new)}).")
+        await style.ok(ctx, f"{member.display_name} now has **{new:,}** {kind} XP (level {level_for(new)}).")
 
     @levels.command(name="setxp")
     async def levels_setxp(self, ctx, member: discord.Member, amount: commands.Range[int, 0, 100_000_000], kind: str = "text"):
@@ -307,7 +308,7 @@ class Levels(commands.Cog):
     async def levels_resetxp(self, ctx, member: discord.Member):
         """Reset a member to level 0 (text and voice)."""
         await db.delete_xp_user(ctx.guild.id, member.id)
-        await ctx.send(f"✅ Reset XP for {member.display_name}.")
+        await style.ok(ctx, f"Reset XP for {member.display_name}.")
 
     @levels.group(name="role", invoke_without_command=True)
     async def levels_role(self, ctx):
@@ -318,15 +319,15 @@ class Levels(commands.Cog):
     async def levels_role_add(self, ctx, level: commands.Range[int, 1, 1000], role: discord.Role):
         """Give a role when members reach a level."""
         if role.managed or role >= ctx.guild.me.top_role:
-            return await ctx.send("❌ I can't hand out that role (managed, or above my highest role).")
+            return await style.err(ctx, "I can't hand out that role (managed, or above my highest role).")
         await db.set_level_role(ctx.guild.id, level, role.id)
-        await ctx.send(f"✅ Reaching level {level} now gives {role.mention}. Run `levels sync` to apply to existing members.")
+        await style.ok(ctx, f"Reaching level {level} now gives {role.mention}. Run `levels sync` to apply to existing members.")
 
     @levels_role.command(name="remove")
     async def levels_role_remove(self, ctx, level: commands.Range[int, 1, 1000]):
         """Remove the role tied to a level."""
         removed = await db.remove_level_role(ctx.guild.id, level)
-        await ctx.send("✅ Removed." if removed else f"No role is set for level {level}.")
+        await style.ok(ctx, "Removed." if removed else f"No role is set for level {level}.")
 
     @levels_role.command(name="list")
     async def levels_role_list(self, ctx):
@@ -350,7 +351,7 @@ class Levels(commands.Cog):
                 )
                 await self._apply_level_roles(member, best)
                 count += 1
-        await ctx.send(f"✅ Synced level roles for {count} member(s).")
+        await style.ok(ctx, f"Synced level roles for {count} member(s).")
 
     @levels.command(name="cleanup", aliases=["clean"])
     async def levels_cleanup(self, ctx):
@@ -360,7 +361,7 @@ class Levels(commands.Cog):
             if ctx.guild.get_member(user_id) is None:
                 await db.delete_xp_user(ctx.guild.id, user_id)
                 removed += 1
-        await ctx.send(f"✅ Removed XP for {removed} member(s) who left.")
+        await style.ok(ctx, f"Removed XP for {removed} member(s) who left.")
 
     @levels.command(name="reset", aliases=["wipe"])
     async def levels_reset(self, ctx):

@@ -45,21 +45,24 @@ async def guild_color(guild_id: int, fallback: discord.Color = COLOR_OK) -> disc
     return parsed or fallback
 
 
-async def send(ctx, text: str, color: discord.Color = None):
+async def send(ctx, text: str, color: discord.Color = None, **kwargs):
     """A plain, single-sentence embed in the guild's accent color (or the
-    given fallback)."""
+    given fallback). Extra kwargs (e.g. delete_after) are forwarded to
+    ctx.send; allowed_mentions defaults to no pings unless overridden."""
     resolved = await guild_color(ctx.guild.id, color or COLOR_OK) if ctx.guild else (color or COLOR_OK)
     embed = discord.Embed(description=text, color=resolved)
-    await ctx.send(embed=embed, allowed_mentions=no_pings())
+    kwargs.setdefault("allowed_mentions", no_pings())
+    return await ctx.send(embed=embed, **kwargs)
 
 
-async def ok(ctx, text: str):
-    await send(ctx, text, COLOR_SUCCESS)
+async def ok(ctx, text: str, **kwargs):
+    return await send(ctx, text, COLOR_SUCCESS, **kwargs)
 
 
-async def err(ctx, text: str):
+async def err(ctx, text: str, **kwargs):
     embed = discord.Embed(description=f"❌ {text}", color=COLOR_DANGER)
-    await ctx.send(embed=embed, allowed_mentions=no_pings())
+    kwargs.setdefault("allowed_mentions", no_pings())
+    return await ctx.send(embed=embed, **kwargs)
 
 
 async def warn(ctx, text: str):

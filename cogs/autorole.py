@@ -15,6 +15,7 @@ from discord.ext import commands, tasks
 
 from database import db
 from cogs.moderation_extended import parse_duration
+from cogs import style
 
 
 def _fmt_duration(seconds: int | None) -> str:
@@ -104,7 +105,7 @@ class Autorole(commands.Cog):
         """Give new members this role. Add a duration (e.g. 7d) to make it temporary."""
         error = self._check_role(ctx, role)
         if error:
-            return await ctx.send(f"❌ {error}")
+            return await style.err(ctx, f"{error}")
         seconds = None
         if duration:
             try:
@@ -112,7 +113,7 @@ class Autorole(commands.Cog):
             except ValueError as exc:
                 return await ctx.send(str(exc))
         await db.add_autorole(ctx.guild.id, role.id, "human", seconds)
-        await ctx.send(f"✅ New members will get {role.mention} ({_fmt_duration(seconds)}).")
+        await style.ok(ctx, f"New members will get {role.mention} ({_fmt_duration(seconds)}).")
 
     @autorole.command(name="bot")
     async def autorole_bot(self, ctx: commands.Context, role: discord.Role):
@@ -123,9 +124,9 @@ class Autorole(commands.Cog):
             return await ctx.send(f"Removed {role.mention} from the bot autoroles.")
         error = self._check_role(ctx, role)
         if error:
-            return await ctx.send(f"❌ {error}")
+            return await style.err(ctx, f"{error}")
         await db.add_autorole(ctx.guild.id, role.id, "bot", None)
-        await ctx.send(f"✅ New bots will get {role.mention}.")
+        await style.ok(ctx, f"New bots will get {role.mention}.")
 
     @autorole.command(name="remove", aliases=["delete"])
     async def autorole_remove(self, ctx: commands.Context, role: discord.Role):
@@ -149,7 +150,7 @@ class Autorole(commands.Cog):
     async def autorole_reset(self, ctx: commands.Context):
         """Remove every autorole."""
         await db.clear_autoroles(ctx.guild.id)
-        await ctx.send("✅ All autoroles cleared.")
+        await style.ok(ctx, "All autoroles cleared.")
 
 
 async def setup(bot: commands.Bot):

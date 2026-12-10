@@ -13,6 +13,7 @@ from discord.ext import commands
 
 from database import db
 from cogs.moderation import IMMUNE, hierarchy_ok
+from cogs import style
 
 COLOR = 0x2B2D31
 
@@ -130,7 +131,7 @@ class ServerTools(commands.Cog):
         """Remove all immunity."""
         await db.clear_immune(ctx.guild.id)
         IMMUNE.pop(ctx.guild.id, None)
-        await ctx.send("✅ Immunity cleared.")
+        await style.ok(ctx, "Immunity cleared.")
 
     # ---------- staff votes ----------
 
@@ -176,7 +177,7 @@ class ServerTools(commands.Cog):
         if kind not in makers:
             return await ctx.send("Type must be `text`, `voice` or `category`.")
         created = await makers[kind](name, reason=f"{ctx.author}: channel create")
-        await ctx.send(f"✅ Created {created.mention}.")
+        await style.ok(ctx, f"Created {created.mention}.")
 
     @channel.command(name="remove", aliases=["delete"])
     async def channel_remove(self, ctx: commands.Context, channel: discord.abc.GuildChannel):
@@ -190,7 +191,7 @@ class ServerTools(commands.Cog):
     async def channel_rename(self, ctx: commands.Context, channel: discord.abc.GuildChannel, *, name: str):
         """Rename a channel."""
         await channel.edit(name=name, reason=f"{ctx.author}: channel rename")
-        await ctx.send(f"✅ Renamed to **{name}**.")
+        await style.ok(ctx, f"Renamed to **{name}**.")
 
     @channel.command(name="sync")
     async def channel_sync(self, ctx: commands.Context, channel: discord.abc.GuildChannel = None):
@@ -199,7 +200,7 @@ class ServerTools(commands.Cog):
         if channel.category is None:
             return await ctx.send("That channel isn't in a category.")
         await channel.edit(sync_permissions=True, reason=f"{ctx.author}: channel sync")
-        await ctx.send(f"✅ {channel.mention} now matches **{channel.category.name}**.")
+        await style.ok(ctx, f"{channel.mention} now matches **{channel.category.name}**.")
 
     # ---------- threads ----------
 
@@ -220,7 +221,7 @@ class ServerTools(commands.Cog):
         if t is None:
             return await ctx.send("Run this inside a thread.")
         await t.edit(name=name[:100])
-        await ctx.send("✅ Renamed.")
+        await style.ok(ctx, "Renamed.")
 
     @thread.command(name="lock")
     async def thread_lock(self, ctx: commands.Context):
@@ -247,7 +248,7 @@ class ServerTools(commands.Cog):
         if t is None:
             return await ctx.send("Run this inside a thread.")
         await t.add_user(member)
-        await ctx.send(f"✅ Added {member.mention}.", allowed_mentions=discord.AllowedMentions.none())
+        await style.ok(ctx, f"Added {member.mention}.", allowed_mentions=discord.AllowedMentions.none())
 
     @thread.command(name="remove")
     async def thread_remove(self, ctx: commands.Context, member: discord.Member):
@@ -256,7 +257,7 @@ class ServerTools(commands.Cog):
         if t is None:
             return await ctx.send("Run this inside a thread.")
         await t.remove_user(member)
-        await ctx.send(f"✅ Removed {member.mention}.", allowed_mentions=discord.AllowedMentions.none())
+        await style.ok(ctx, f"Removed {member.mention}.", allowed_mentions=discord.AllowedMentions.none())
 
     # ---------- autothread ----------
 

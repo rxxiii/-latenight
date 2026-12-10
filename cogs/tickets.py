@@ -8,6 +8,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from database import db
+from cogs import style
 
 
 class Tickets(commands.Cog):
@@ -216,7 +217,7 @@ class Tickets(commands.Cog):
         if not await self._ticket_ctx(ctx):
             return
         await ctx.channel.edit(name=name[:100], reason=f"{ctx.author}: ticket rename")
-        await ctx.send(f"✅ Renamed to **{name[:100]}**.")
+        await style.ok(ctx, f"Renamed to **{name[:100]}**.")
 
     @ticket.command(name="topic")
     async def ticket_topic(self, ctx: commands.Context, *, text: str):
@@ -227,21 +228,21 @@ class Tickets(commands.Cog):
             await ctx.channel.edit(topic=text[:1000])
         except discord.HTTPException:
             pass
-        await ctx.send("✅ Topic set.")
+        await style.ok(ctx, "Topic set.")
 
     @ticket.command(name="allow")
     async def ticket_allow(self, ctx: commands.Context, target: discord.Member | discord.Role):
         if not await self._ticket_ctx(ctx):
             return
         await ctx.channel.set_permissions(target, view_channel=True, send_messages=True, read_message_history=True)
-        await ctx.send(f"✅ {target.mention} can now access this ticket.", allowed_mentions=discord.AllowedMentions.none())
+        await style.ok(ctx, f"{target.mention} can now access this ticket.", allowed_mentions=discord.AllowedMentions.none())
 
     @ticket.command(name="deny")
     async def ticket_deny(self, ctx: commands.Context, target: discord.Member | discord.Role):
         if not await self._ticket_ctx(ctx):
             return
         await ctx.channel.set_permissions(target, overwrite=None)
-        await ctx.send(f"✅ Removed {target.mention} from this ticket.", allowed_mentions=discord.AllowedMentions.none())
+        await style.ok(ctx, f"Removed {target.mention} from this ticket.", allowed_mentions=discord.AllowedMentions.none())
 
     @ticket.command(name="list")
     @commands.has_permissions(manage_channels=True)
@@ -296,7 +297,7 @@ class Tickets(commands.Cog):
     @ticket_blacklist.command(name="remove")
     async def ticket_bl_remove(self, ctx: commands.Context, member: discord.Member):
         await db.ticket_bl_remove(ctx.guild.id, member.id)
-        await ctx.send(f"✅ {member.mention} can open tickets again.", allowed_mentions=discord.AllowedMentions.none())
+        await style.ok(ctx, f"{member.mention} can open tickets again.", allowed_mentions=discord.AllowedMentions.none())
 
 
     @commands.Cog.listener()

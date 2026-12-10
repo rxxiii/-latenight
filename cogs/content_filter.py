@@ -9,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from database import db
+from cogs import style
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
@@ -63,7 +64,7 @@ class ContentFilter(commands.Cog):
     @contentfilter.command(name="enable")
     async def contentfilter_enable(self, ctx: commands.Context):
         await db.set_guild_config(ctx.guild.id, content_filter_enabled=1)
-        await ctx.send("✅ Content filter enabled.")
+        await style.ok(ctx, "Content filter enabled.")
 
     @contentfilter.command(name="disable")
     async def contentfilter_disable(self, ctx: commands.Context):
