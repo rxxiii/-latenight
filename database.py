@@ -280,6 +280,82 @@ CREATE TABLE IF NOT EXISTS guild_filter_words (
     PRIMARY KEY (guild_id, word)
 );
 
+CREATE TABLE IF NOT EXISTS invite_joins (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    inviter_id INTEGER,
+    invite_code TEXT,
+    joined_at REAL,
+    left_at REAL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS invite_counts (
+    guild_id INTEGER NOT NULL,
+    inviter_id INTEGER NOT NULL,
+    regular INTEGER DEFAULT 0,
+    leaves INTEGER DEFAULT 0,
+    fake INTEGER DEFAULT 0,
+    bonus INTEGER DEFAULT 0,
+    PRIMARY KEY (guild_id, inviter_id)
+);
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    channel_id INTEGER,
+    guild_id INTEGER,
+    remind_at REAL NOT NULL,
+    text TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    done INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS polls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    options TEXT NOT NULL,
+    creator_id INTEGER,
+    ends_at REAL,
+    closed INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS suggestion_config (
+    guild_id INTEGER PRIMARY KEY,
+    channel_id INTEGER,
+    next_id INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS suggestions (
+    guild_id INTEGER NOT NULL,
+    local_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    message_id INTEGER,
+    content TEXT NOT NULL,
+    status TEXT DEFAULT 'pending',
+    created_at REAL,
+    PRIMARY KEY (guild_id, local_id)
+);
+
+CREATE TABLE IF NOT EXISTS birthday_config (
+    guild_id INTEGER PRIMARY KEY,
+    channel_id INTEGER,
+    role_id INTEGER,
+    last_announced TEXT
+);
+
+CREATE TABLE IF NOT EXISTS birthdays (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    month INTEGER NOT NULL,
+    day INTEGER NOT NULL,
+    year INTEGER,
+    PRIMARY KEY (guild_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS verify_config (
     guild_id INTEGER PRIMARY KEY,
     channel_id INTEGER,
@@ -3038,6 +3114,246 @@ class Database:
                 channel_id,
             ),
         )
+        await self.conn.commit()
+
+    # ============================================================
+    # INVITE TRACKER
+    # ============================================================
+
+    async def record_invite_join(self, guild_id, user_id, inviter_id, code):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO invite_joins (guild_id, user_id, inviter_id, invite_code, joined_at, left_at) "
+            "VALUES (?, ?, ?, ?, ?, NULL)",
+            (guild_id, user_id, inviter_id, code, time.time()),
+        )
+        await self.conn.commit()
+
+    async def record_invite_leave(self, guild_id, user_id):
+        cur = await self.conn.execute(
+            "SELECT inviter_id FROM invite_joins WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        row = await cur.fetchone()
+        await self.conn.execute(
+            "UPDATE invite_joins SET left_at = ? WHERE guild_id = ? AND user_id = ?",
+            (time.time(), guild_id, user_id),
+        )
+        if row and row["inviter_id"]:
+            await self.conn.execute(
+                "INSERT INTO invite_counts (guild_id, inviter_id, leaves) VALUES (?, ?, 1) "
+                "ON CONFLICT(guild_id, inviter_id) DO UPDATE SET leaves = leaves + 1",
+                (guild_id, row["inviter_id"]),
+            )
+        await self.conn.commit()
+
+    async def add_invite_credit(self, guild_id, inviter_id, kind="regular", amount=1):
+        col = {"regular": "regular", "fake": "fake", "bonus": "bonus"}[kind]
+        await self.conn.execute(
+            f"INSERT INTO invite_counts (guild_id, inviter_id, {col}) VALUES (?, ?, ?) "
+            f"ON CONFLICT(guild_id, inviter_id) DO UPDATE SET {col} = {col} + excluded.{col}",
+            (guild_id, inviter_id, amount),
+        )
+        await self.conn.commit()
+
+    async def set_bonus_invites(self, guild_id, inviter_id, amount):
+        await self.conn.execute(
+            "INSERT INTO invite_counts (guild_id, inviter_id, bonus) VALUES (?, ?, ?) "
+            "ON CONFLICT(guild_id, inviter_id) DO UPDATE SET bonus = ?",
+            (guild_id, inviter_id, amount, amount),
+        )
+        await self.conn.commit()
+
+    async def get_invite_counts(self, guild_id, inviter_id):
+        cur = await self.conn.execute(
+            "SELECT * FROM invite_counts WHERE guild_id = ? AND inviter_id = ?", (guild_id, inviter_id)
+        )
+        row = await cur.fetchone()
+        return row or {"regular": 0, "leaves": 0, "fake": 0, "bonus": 0}
+
+    async def get_invite_leaderboard(self, guild_id, limit=10):
+        cur = await self.conn.execute(
+            "SELECT inviter_id, regular, leaves, fake, bonus, "
+            "(regular - leaves - fake + bonus) AS total FROM invite_counts "
+            "WHERE guild_id = ? ORDER BY total DESC LIMIT ?",
+            (guild_id, limit),
+        )
+        return await cur.fetchall()
+
+    async def get_inviter_of(self, guild_id, user_id):
+        cur = await self.conn.execute(
+            "SELECT inviter_id, invite_code, joined_at FROM invite_joins WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        return await cur.fetchone()
+
+    async def get_invited_by(self, guild_id, inviter_id):
+        cur = await self.conn.execute(
+            "SELECT user_id FROM invite_joins WHERE guild_id = ? AND inviter_id = ? AND left_at IS NULL",
+            (guild_id, inviter_id),
+        )
+        return [r["user_id"] for r in await cur.fetchall()]
+
+    # ============================================================
+    # REMINDERS
+    # ============================================================
+
+    async def add_reminder(self, user_id, channel_id, guild_id, remind_at, text):
+        cur = await self.conn.execute(
+            "INSERT INTO reminders (user_id, channel_id, guild_id, remind_at, text, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, channel_id, guild_id, remind_at, text, time.time()),
+        )
+        await self.conn.commit()
+        return cur.lastrowid
+
+    async def list_reminders(self, user_id):
+        cur = await self.conn.execute(
+            "SELECT * FROM reminders WHERE user_id = ? AND done = 0 ORDER BY remind_at", (user_id,)
+        )
+        return await cur.fetchall()
+
+    async def cancel_reminder(self, user_id, reminder_id):
+        cur = await self.conn.execute(
+            "UPDATE reminders SET done = 1 WHERE id = ? AND user_id = ? AND done = 0", (reminder_id, user_id)
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def due_reminders(self, now):
+        cur = await self.conn.execute("SELECT * FROM reminders WHERE done = 0 AND remind_at <= ?", (now,))
+        rows = await cur.fetchall()
+        if rows:
+            ids = [r["id"] for r in rows]
+            await self.conn.execute(
+                f"UPDATE reminders SET done = 1 WHERE id IN ({','.join('?' * len(ids))})", ids
+            )
+            await self.conn.commit()
+        return rows
+
+    # ============================================================
+    # POLLS
+    # ============================================================
+
+    async def add_poll(self, guild_id, channel_id, message_id, question, options_json, creator_id, ends_at=None):
+        cur = await self.conn.execute(
+            "INSERT INTO polls (guild_id, channel_id, message_id, question, options, creator_id, ends_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (guild_id, channel_id, message_id, question, options_json, creator_id, ends_at),
+        )
+        await self.conn.commit()
+        return cur.lastrowid
+
+    async def due_polls(self, now):
+        cur = await self.conn.execute("SELECT * FROM polls WHERE closed = 0 AND ends_at IS NOT NULL AND ends_at <= ?", (now,))
+        return await cur.fetchall()
+
+    async def close_poll(self, poll_id):
+        await self.conn.execute("UPDATE polls SET closed = 1 WHERE id = ?", (poll_id,))
+        await self.conn.commit()
+
+    async def get_poll_by_message(self, message_id):
+        cur = await self.conn.execute("SELECT * FROM polls WHERE message_id = ?", (message_id,))
+        return await cur.fetchone()
+
+    # ============================================================
+    # SUGGESTIONS
+    # ============================================================
+
+    async def get_suggestion_config(self, guild_id):
+        cur = await self.conn.execute("SELECT * FROM suggestion_config WHERE guild_id = ?", (guild_id,))
+        return await cur.fetchone()
+
+    async def set_suggestion_channel(self, guild_id, channel_id):
+        await self.conn.execute(
+            "INSERT INTO suggestion_config (guild_id, channel_id) VALUES (?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET channel_id = ?",
+            (guild_id, channel_id, channel_id),
+        )
+        await self.conn.commit()
+
+    async def add_suggestion(self, guild_id, user_id, content, message_id=None):
+        cur = await self.conn.execute("SELECT next_id FROM suggestion_config WHERE guild_id = ?", (guild_id,))
+        row = await cur.fetchone()
+        local_id = (row["next_id"] if row else 1)
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO suggestion_config (guild_id, channel_id, next_id) VALUES "
+            "(?, COALESCE((SELECT channel_id FROM suggestion_config WHERE guild_id = ?), NULL), ?)",
+            (guild_id, guild_id, local_id + 1),
+        )
+        await self.conn.execute(
+            "INSERT INTO suggestions (guild_id, local_id, user_id, message_id, content, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (guild_id, local_id, user_id, message_id, content, time.time()),
+        )
+        await self.conn.commit()
+        return local_id
+
+    async def set_suggestion_message(self, guild_id, local_id, message_id):
+        await self.conn.execute(
+            "UPDATE suggestions SET message_id = ? WHERE guild_id = ? AND local_id = ?",
+            (message_id, guild_id, local_id),
+        )
+        await self.conn.commit()
+
+    async def get_suggestion(self, guild_id, local_id):
+        cur = await self.conn.execute(
+            "SELECT * FROM suggestions WHERE guild_id = ? AND local_id = ?", (guild_id, local_id)
+        )
+        return await cur.fetchone()
+
+    async def set_suggestion_status(self, guild_id, local_id, status):
+        await self.conn.execute(
+            "UPDATE suggestions SET status = ? WHERE guild_id = ? AND local_id = ?", (status, guild_id, local_id)
+        )
+        await self.conn.commit()
+
+    # ============================================================
+    # BIRTHDAYS
+    # ============================================================
+
+    async def set_birthday(self, guild_id, user_id, month, day, year=None):
+        await self.conn.execute(
+            "INSERT INTO birthdays (guild_id, user_id, month, day, year) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET month = ?, day = ?, year = ?",
+            (guild_id, user_id, month, day, year, month, day, year),
+        )
+        await self.conn.commit()
+
+    async def remove_birthday(self, guild_id, user_id):
+        cur = await self.conn.execute(
+            "DELETE FROM birthdays WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def get_birthday(self, guild_id, user_id):
+        cur = await self.conn.execute(
+            "SELECT * FROM birthdays WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        return await cur.fetchone()
+
+    async def get_birthdays_on(self, guild_id, month, day):
+        cur = await self.conn.execute(
+            "SELECT user_id FROM birthdays WHERE guild_id = ? AND month = ? AND day = ?", (guild_id, month, day)
+        )
+        return [r["user_id"] for r in await cur.fetchall()]
+
+    async def upcoming_birthdays(self, guild_id, limit=10):
+        cur = await self.conn.execute(
+            "SELECT * FROM birthdays WHERE guild_id = ? ORDER BY month, day LIMIT ?", (guild_id, limit)
+        )
+        return await cur.fetchall()
+
+    async def get_birthday_config(self, guild_id):
+        cur = await self.conn.execute("SELECT * FROM birthday_config WHERE guild_id = ?", (guild_id,))
+        return await cur.fetchone()
+
+    async def set_birthday_config(self, guild_id, **fields):
+        await self.conn.execute("INSERT OR IGNORE INTO birthday_config (guild_id) VALUES (?)", (guild_id,))
+        if fields:
+            cols = ", ".join(f"{k} = ?" for k in fields)
+            await self.conn.execute(
+                f"UPDATE birthday_config SET {cols} WHERE guild_id = ?", list(fields.values()) + [guild_id]
+            )
         await self.conn.commit()
 
     # ============================================================

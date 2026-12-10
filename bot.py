@@ -289,6 +289,7 @@ class BleedClone(commands.Bot):
             "cogs.snipe",
             "cogs.blacklist",
             "cogs.vault",
+            "cogs.community",
             "cogs.content_filter",
             "cogs.lockdown",
             "cogs.games",
