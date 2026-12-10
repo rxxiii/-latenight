@@ -1,6 +1,8 @@
+import asyncio
 import base64
 import datetime
 import json
+import logging
 import os
 
 import aiohttp
@@ -11,12 +13,21 @@ from discord.ext import commands
 from database import db
 from cogs import style
 
+_log = logging.getLogger("bleedclone")
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+GEMINI_UPLOAD_URL = f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={GEMINI_API_KEY}"
+GEMINI_FILES_URL = "https://generativelanguage.googleapis.com/v1beta"
 
-# Gemini's inline (base64-in-request) upload limit is ~20MB — stay under it.
-MAX_FILE_BYTES = 19 * 1024 * 1024
+# Gemini's inline (base64-in-request) upload limit is ~20MB — anything under
+# this goes straight in the request. Anything bigger (a lot of "gore video"
+# reposts are well over 20MB) gets uploaded through Gemini's File API instead,
+# up to MAX_FILE_BYTES, so large attachments still get scanned instead of
+# silently skipped.
+MAX_INLINE_BYTES = 19 * 1024 * 1024
+MAX_FILE_BYTES = 100 * 1024 * 1024
 
 CLASSIFY_PROMPT = (
     "You are a content moderation classifier for a Discord server. Look at this "
@@ -86,6 +97,85 @@ class ContentFilter(commands.Cog):
         await db.set_guild_config(ctx.guild.id, content_filter_action=action)
         await ctx.send(f"Action on flagged content set to **{action}**.")
 
+    async def _upload_to_gemini_file(self, data: bytes, mime_type: str):
+        """Upload media too big for an inline request to Gemini's File API and
+        wait for it to finish processing. Returns (file_uri, file_name) or
+        None on any failure."""
+        try:
+            async with self.session.post(
+                GEMINI_UPLOAD_URL,
+                headers={
+                    "X-Goog-Upload-Protocol": "resumable",
+                    "X-Goog-Upload-Command": "start",
+                    "X-Goog-Upload-Header-Content-Length": str(len(data)),
+                    "X-Goog-Upload-Header-Content-Type": mime_type,
+                    "Content-Type": "application/json",
+                },
+                json={"file": {"display_name": "scan"}},
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                upload_url = resp.headers.get("X-Goog-Upload-URL")
+                if resp.status >= 300 or not upload_url:
+                    return None
+        except Exception:
+            _log.warning("content filter: Gemini file upload (start) failed", exc_info=True)
+            return None
+
+        try:
+            async with self.session.post(
+                upload_url,
+                headers={
+                    "X-Goog-Upload-Offset": "0",
+                    "X-Goog-Upload-Command": "upload, finalize",
+                    "Content-Length": str(len(data)),
+                },
+                data=data,
+                timeout=aiohttp.ClientTimeout(total=180),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                file_info = (await resp.json()).get("file", {})
+        except Exception:
+            _log.warning("content filter: Gemini file upload (data) failed", exc_info=True)
+            return None
+
+        name = file_info.get("name")
+        uri = file_info.get("uri")
+        state = file_info.get("state")
+        if not name or not uri:
+            return None
+
+        # Videos need server-side processing before they can be referenced —
+        # poll until ACTIVE (or give up after ~60s).
+        for _ in range(20):
+            if state == "ACTIVE":
+                return uri, name
+            if state == "FAILED":
+                return None
+            await asyncio.sleep(3)
+            try:
+                async with self.session.get(
+                    f"{GEMINI_FILES_URL}/{name}?key={GEMINI_API_KEY}",
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    if resp.status != 200:
+                        return None
+                    info = await resp.json()
+                    state = info.get("state")
+                    uri = info.get("uri", uri)
+            except Exception:
+                return None
+        return None  # never became ACTIVE in time
+
+    async def _delete_gemini_file(self, name: str):
+        try:
+            await self.session.delete(
+                f"{GEMINI_FILES_URL}/{name}?key={GEMINI_API_KEY}",
+                timeout=aiohttp.ClientTimeout(total=15),
+            )
+        except Exception:
+            pass
+
     async def _classify(self, url: str, mime_type: str):
         try:
             async with self.session.get(url) as resp:
@@ -96,13 +186,23 @@ class ContentFilter(commands.Cog):
             return None
 
         if len(data) > MAX_FILE_BYTES:
-            return None  # too large to scan inline — skipped, not flagged
+            return None  # too large to scan at all — skipped, not flagged
+
+        file_name = None
+        if len(data) <= MAX_INLINE_BYTES:
+            media_part = {"inline_data": {"mime_type": mime_type, "data": base64.b64encode(data).decode()}}
+        else:
+            uploaded = await self._upload_to_gemini_file(data, mime_type)
+            if not uploaded:
+                return None  # couldn't upload/process in time — skipped, not flagged
+            file_uri, file_name = uploaded
+            media_part = {"file_data": {"mime_type": mime_type, "file_uri": file_uri}}
 
         payload = {
             "contents": [{
                 "parts": [
                     {"text": CLASSIFY_PROMPT},
-                    {"inline_data": {"mime_type": mime_type, "data": base64.b64encode(data).decode()}},
+                    media_part,
                 ]
             }],
             "generationConfig": {"response_mime_type": "application/json"},
@@ -111,13 +211,16 @@ class ContentFilter(commands.Cog):
             async with self.session.post(
                 f"{GEMINI_URL}?key={GEMINI_API_KEY}",
                 json=payload,
-                timeout=aiohttp.ClientTimeout(total=30),
+                timeout=aiohttp.ClientTimeout(total=60),
             ) as resp:
                 if resp.status != 200:
                     return None
                 result = await resp.json()
         except Exception:
             return None
+        finally:
+            if file_name:
+                await self._delete_gemini_file(file_name)
 
         try:
             text = result["candidates"][0]["content"]["parts"][0]["text"]
