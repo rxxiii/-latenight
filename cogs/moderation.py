@@ -207,6 +207,39 @@ class Moderation(commands.Cog):
         await db.log_mod_action(ctx.guild.id, ctx.author.id, "kick", int(time.time()))
         await _bleed_embed(ctx, f"👢 {ctx.author.mention}: Kicked **{member.display_name}** — {reason}", discord.Color.red())
 
+    # ---------- strip ----------
+
+    @commands.hybrid_command(name="strip", description="Remove all roles with dangerous permissions from a member.")
+    @fake_or_real_permission("manage_roles")
+    @commands.bot_has_permissions(manage_roles=True)
+    @app_commands.describe(member="Member to strip dangerous roles from", reason="Reason for the action")
+    async def strip(self, ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"):
+        ok, error = hierarchy_ok(ctx, member)
+        if not ok:
+            return await ctx.send(error)
+
+        from cogs.antinuke import PROTECTED_PERMS
+        bad_roles = [
+            r for r in member.roles
+            if not r.is_default() and not r.managed and r < ctx.guild.me.top_role
+            and any(getattr(r.permissions, p, False) for p, _, _ in PROTECTED_PERMS)
+        ]
+        if not bad_roles:
+            return await ctx.send(f"{member.mention} doesn't have any roles with dangerous permissions.",
+                                  allowed_mentions=_no_pings())
+
+        try:
+            await member.remove_roles(*bad_roles, reason=f"{ctx.author}: {reason}")
+        except discord.HTTPException as e:
+            return await ctx.send(f"❌ Discord returned an error: `{e}`")
+
+        await db.log_mod_action(ctx.guild.id, ctx.author.id, "strip", int(time.time()))
+        names = ", ".join(r.mention for r in bad_roles)
+        await _bleed_embed(
+            ctx, f"🧹 {ctx.author.mention}: Stripped dangerous role(s) from **{member.display_name}** — {names} — {reason}",
+            discord.Color.red(),
+        )
+
     # ---------- timeout ----------
 
     @commands.hybrid_command(name="timeout", aliases=["mute"], description="Timeout a member for a duration (e.g. 10m, 2h, 1d).")
