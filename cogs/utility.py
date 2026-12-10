@@ -108,8 +108,7 @@ class Utility(commands.Cog):
         embed.set_image(url=user.display_avatar.url)
         await ctx.send(embed=embed, allowed_mentions=_no_role_pings())
 
-    @commands.hybrid_command(name="sav", description="Show a member's server-specific avatar, if they have one.")
-    @app_commands.describe(member="Member to look up (defaults to you)")
+    @commands.command(name="sav", description="Show a member's server-specific avatar, if they have one.")
     async def server_avatar(self, ctx: commands.Context, member: discord.Member = None):
         member = member or ctx.author
         if member.guild_avatar is None:
@@ -118,8 +117,7 @@ class Utility(commands.Cog):
         embed.set_image(url=member.guild_avatar.url)
         await ctx.send(embed=embed, allowed_mentions=_no_role_pings())
 
-    @commands.hybrid_command(name="banner", description="Show a member's profile banner.")
-    @app_commands.describe(member="Member to look up (defaults to you)")
+    @commands.command(name="banner", description="Show a member's profile banner.")
     async def banner(self, ctx: commands.Context, member: discord.Member = None):
         member = member or ctx.author
         user = await self.bot.fetch_user(member.id)  # banner isn't populated on cached Member objects
@@ -129,8 +127,7 @@ class Utility(commands.Cog):
         embed.set_image(url=user.banner.url)
         await ctx.send(embed=embed, allowed_mentions=_no_role_pings())
 
-    @commands.hybrid_command(name="sbanner", description="Show a member's server-specific banner, if they have one.")
-    @app_commands.describe(member="Member to look up (defaults to you)")
+    @commands.command(name="sbanner", description="Show a member's server-specific banner, if they have one.")
     async def server_banner(self, ctx: commands.Context, member: discord.Member = None):
         member = member or ctx.author
         guild_banner = getattr(member, "guild_banner", None)

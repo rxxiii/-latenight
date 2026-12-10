@@ -324,6 +324,80 @@ def mod_settings(config, name: str) -> dict:
     return out
 
 
+# ============================================================
+# Native Discord AutoMod sync for `,filter add`/`,filter remove`
+# ============================================================
+
+AUTOMOD_RULE_BASE_NAME = "Block Custom Words"
+AUTOMOD_MAX_KEYWORDS_PER_RULE = 1000
+AUTOMOD_MAX_KEYWORD_LENGTH = 60
+AUTOMOD_RULE_NAME_RE = re.compile(r"^" + re.escape(AUTOMOD_RULE_BASE_NAME) + r"(?: (\d+))?$")
+
+
+def _automod_rule_index(name: str) -> Optional[int]:
+    m = AUTOMOD_RULE_NAME_RE.match(name)
+    if not m:
+        return None
+    return int(m.group(1)) if m.group(1) else 1
+
+
+async def sync_automod_custom_words(guild: discord.Guild, words: list[str]) -> Optional[str]:
+    """Mirror `words` into native Discord AutoMod "Block Custom Words[ N]"
+    rules (creating, updating, or deleting rules as needed). Returns an
+    error message on failure, or None on success."""
+    usable = sorted({w.lower() for w in words if w and len(w) <= AUTOMOD_MAX_KEYWORD_LENGTH})
+
+    try:
+        existing = await guild.fetch_automod_rules()
+    except discord.Forbidden:
+        return "I'm missing the **Manage Server** permission needed to manage AutoMod rules."
+    except discord.HTTPException as e:
+        return f"Discord rejected the AutoMod lookup: {e}"
+
+    managed = {}
+    for rule in existing:
+        idx = _automod_rule_index(rule.name)
+        if idx is not None:
+            managed[idx] = rule
+
+    chunks = [
+        usable[i:i + AUTOMOD_MAX_KEYWORDS_PER_RULE]
+        for i in range(0, len(usable), AUTOMOD_MAX_KEYWORDS_PER_RULE)
+    ] or [[]]
+
+    try:
+        for i, chunk in enumerate(chunks, start=1):
+            if not chunk and i not in managed:
+                continue
+            name = AUTOMOD_RULE_BASE_NAME if i == 1 else f"{AUTOMOD_RULE_BASE_NAME} {i}"
+            trigger = discord.AutoModTrigger(type=discord.AutoModRuleTriggerType.keyword, keyword_filter=chunk)
+            action = discord.AutoModRuleAction(type=discord.AutoModRuleActionType.block_message)
+            if i in managed:
+                await managed[i].edit(
+                    name=name, trigger=trigger, actions=[action], enabled=True,
+                    reason="Synced from ,filter add/remove",
+                )
+            else:
+                await guild.create_automod_rule(
+                    name=name, event_type=discord.AutoModRuleEventType.message_send,
+                    trigger=trigger, actions=[action], enabled=True,
+                    reason="Created by ,filter add",
+                )
+
+        for idx, rule in managed.items():
+            if idx > len(chunks):
+                try:
+                    await rule.delete(reason="No longer needed by ,filter add/remove")
+                except discord.HTTPException:
+                    pass
+    except discord.Forbidden:
+        return "I'm missing the **Manage Server** permission needed to manage AutoMod rules."
+    except discord.HTTPException as e:
+        return f"Discord rejected the AutoMod update: {e}"
+
+    return None
+
+
 class ModuleSelect(discord.ui.Select):
     def __init__(self, dash: "FilterDashboard", options):
         self.dash = dash
@@ -624,7 +698,7 @@ class Filter(commands.Cog):
     async def filter_group(self, ctx: commands.Context):
         await ctx.send_help(ctx.command)
 
-    @filter_group.command(name="config", aliases=["settings"], description="view all filter settings and punishments", extras={"order": 19, "example": "filter config", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="config", aliases=["settings"], description="view all filter settings and punishments", extras={"order": 19, "example": "filter config", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def filter_config_cmd(self, ctx: commands.Context):
         config = await db.get_filter_config(ctx.guild.id)
@@ -685,7 +759,7 @@ class Filter(commands.Cog):
 
     # ----- per-server blocked words -----
 
-    @filter_group.group(name="words", invoke_without_command=True, description="configure the words filter module or add filtered words", extras={"order": 3, "example": "filter words add badword", "perms": "Manage Server"})
+    @filter_group.group(with_app_command=False, name="words", invoke_without_command=True, description="configure the words filter module or add filtered words", extras={"order": 3, "example": "filter words add badword", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def filter_words(self, ctx: commands.Context):
         words = await db.get_guild_filter_words(ctx.guild.id)
@@ -693,7 +767,7 @@ class Filter(commands.Cog):
             f"**Server blocked words ({len(words)}):** " + (", ".join(f"`{w}`" for w in words)[:1800] or "None")
         )
 
-    @filter_words.command(name="add", description="Block word(s) in THIS server only.")
+    @filter_words.command(with_app_command=False, name="add", description="Block word(s) in THIS server only.")
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(words="Word(s) or phrases to block — separate multiple with commas or new lines")
     async def filter_words_add(self, ctx: commands.Context, *, words: str):
@@ -704,7 +778,7 @@ class Filter(commands.Cog):
             await db.add_guild_filter_word(ctx.guild.id, word)
         await ctx.send(f"Added {len(word_list)} word(s) to this server's blocked list.")
 
-    @filter_words.command(name="remove", description="Unblock word(s) in THIS server.")
+    @filter_words.command(with_app_command=False, name="remove", description="Unblock word(s) in THIS server.")
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(words="Word(s) to unblock — separate multiple with commas or new lines")
     async def filter_words_remove(self, ctx: commands.Context, *, words: str):
@@ -736,7 +810,7 @@ class Filter(commands.Cog):
             return None
         return "+".join(dict.fromkeys(parts)), minutes
 
-    @filter_group.command(name="punish", description="choose the default punishment for saying a filtered word", extras={"order": 4, "example": "filter punish timeout+warn 30", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="punish", description="choose the default punishment for saying a filtered word", extras={"order": 4, "example": "filter punish timeout+warn 30", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(actions="Any of: delete, warn, timeout, kick, ban, dm — combine with + (add minutes for timeout)")
     async def filter_punish(self, ctx: commands.Context, *, actions: str):
@@ -751,7 +825,7 @@ class Filter(commands.Cog):
         extra = f" ({minutes} min timeout)" if minutes else ""
         await ctx.send(f"✅ Default punishment for filtered words: `{describe_actions(acts)}`{extra}.")
 
-    @filter_group.command(name="wordpunish", description="set a different punishment for one specific filtered word", extras={"order": 5, "example": "filter wordpunish badword ban", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="wordpunish", description="set a different punishment for one specific filtered word", extras={"order": 5, "example": "filter wordpunish badword ban", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(word="A word already on the list", actions="delete, warn, timeout, kick, ban, dm (combine with +) — or `default` to clear")
     async def filter_wordpunish(self, ctx: commands.Context, word: str, *, actions: str):
@@ -768,7 +842,7 @@ class Filter(commands.Cog):
         await db.set_word_action(ctx.guild.id, word, acts, minutes)
         await ctx.send(f"✅ Saying `{word}` now results in `{describe_actions(acts)}`" + (f" ({minutes} min)." if minutes else "."))
 
-    @filter_group.command(name="gifs", description="turn GIF scanning for filtered words on or off", extras={"order": 6, "example": "filter gifs on", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="gifs", description="turn GIF scanning for filtered words on or off", extras={"order": 6, "example": "filter gifs on", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(state="on or off", ocr="Also read text inside GIF frames (on/off, needs GEMINI_API_KEY)")
     async def filter_gifs(self, ctx: commands.Context, state: bool, ocr: Optional[bool] = None):
@@ -784,7 +858,7 @@ class Filter(commands.Cog):
 
     # ----- bot-wide blocked words (owner only) -----
 
-    @filter_group.command(name="gadd", hidden=True, description="[Bot owner] Add word(s) to the GLOBAL blocked list — applies to every server.")
+    @filter_group.command(with_app_command=False, name="gadd", hidden=True, description="[Bot owner] Add word(s) to the GLOBAL blocked list — applies to every server.")
     @commands.is_owner()
     @app_commands.describe(words="Word(s) to block — separate multiple with commas or new lines")
     async def filter_gadd(self, ctx: commands.Context, *, words: str):
@@ -795,7 +869,7 @@ class Filter(commands.Cog):
             await db.add_global_filter_word(word)
         await ctx.send(f"Added {len(word_list)} word(s) to the global blocked word list (applies everywhere).")
 
-    @filter_group.command(name="gremove", hidden=True, description="[Bot owner] Remove word(s) from the GLOBAL blocked list.")
+    @filter_group.command(with_app_command=False, name="gremove", hidden=True, description="[Bot owner] Remove word(s) from the GLOBAL blocked list.")
     @commands.is_owner()
     @app_commands.describe(words="Word(s) to unblock — separate multiple with commas or new lines")
     async def filter_gremove(self, ctx: commands.Context, *, words: str):
@@ -809,7 +883,7 @@ class Filter(commands.Cog):
 
     # ----- stain-style commands: add / remove / list / reset / log / ignore / enable / disable / edit -----
 
-    @filter_group.command(name="add", description="add words to the filter list or configure the words filter", extras={"order": 2, "example": "filter add badword, other word", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="add", description="add words to the filter list or configure the words filter", extras={"order": 2, "example": "filter add badword, other word", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(words="Word(s) or phrases to block, separated by commas or new lines")
     async def filter_add_words(self, ctx: commands.Context, *, words: str):
@@ -818,18 +892,38 @@ class Filter(commands.Cog):
             return await ctx.send("No valid words provided.")
         for word in word_list:
             await db.add_guild_filter_word(ctx.guild.id, word)
-        await ctx.send(f"Added {len(word_list)} word(s) to this server's filter.")
 
-    @filter_group.command(name="remove", description="remove words from the filter list", extras={"order": 16, "example": "filter remove badword", "perms": "Manage Server"})
+        config = await db.get_filter_config(ctx.guild.id)
+        effective_words = await self._words_for(ctx.guild.id, config)
+        error = await sync_automod_custom_words(ctx.guild, effective_words)
+
+        msg = f"Added {len(word_list)} word(s) to this server's filter."
+        if error:
+            msg += f"\n⚠️ Couldn't sync to Discord's native AutoMod: {error}"
+        else:
+            msg += "\n✅ Synced to Discord's native AutoMod \"Block Custom Words\" rule(s)."
+        await ctx.send(msg)
+
+    @filter_group.command(with_app_command=False, name="remove", description="remove words from the filter list", extras={"order": 16, "example": "filter remove badword", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(words="Word(s) to unblock, separated by commas or new lines")
     async def filter_remove_words(self, ctx: commands.Context, *, words: str):
         removed = 0
         for word in [w.strip() for w in re.split(r"[,\n]", words) if w.strip()]:
             removed += await db.remove_guild_filter_word(ctx.guild.id, word)
-        await ctx.send(f"Removed {removed} word(s) from this server's filter.")
 
-    @filter_group.command(name="list", description="view all filtered words", extras={"order": 17, "example": "filter list", "perms": "Manage Server"})
+        config = await db.get_filter_config(ctx.guild.id)
+        effective_words = await self._words_for(ctx.guild.id, config)
+        error = await sync_automod_custom_words(ctx.guild, effective_words)
+
+        msg = f"Removed {removed} word(s) from this server's filter."
+        if error:
+            msg += f"\n⚠️ Couldn't sync to Discord's native AutoMod: {error}"
+        else:
+            msg += "\n✅ Synced to Discord's native AutoMod \"Block Custom Words\" rule(s)."
+        await ctx.send(msg)
+
+    @filter_group.command(with_app_command=False, name="list", description="view all filtered words", extras={"order": 17, "example": "filter list", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def filter_list_words(self, ctx: commands.Context):
         words = await db.get_guild_filter_words(ctx.guild.id)
@@ -851,20 +945,20 @@ class Filter(commands.Cog):
         embed.set_footer(text=f"Default punishment: {default} · change with `filter punish` / `filter wordpunish`")
         await ctx.send(embed=embed)
 
-    @filter_group.command(name="reset", description="remove all filtered words at once", extras={"order": 18, "example": "filter reset", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="reset", description="remove all filtered words at once", extras={"order": 18, "example": "filter reset", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def filter_reset_words(self, ctx: commands.Context):
         n = await db.clear_guild_filter_words(ctx.guild.id)
         await ctx.send(f"🗑️ Removed **{n}** filtered word(s).")
 
-    @filter_group.command(name="log", description="set or remove the filter log channel", extras={"order": 20, "example": "filter log #logs", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="log", description="set or remove the filter log channel", extras={"order": 20, "example": "filter log #logs", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(channel="Log channel (omit to remove)")
     async def filter_log(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
         await db.set_filter_config(ctx.guild.id, log_channel_id=channel.id if channel else None)
         await ctx.send(f"Filter logs → {channel.mention}." if channel else "Filter logging removed.")
 
-    @filter_group.command(name="ignore", description="ignore a channel, role, or user from the filters", extras={"order": 21, "example": "filter ignore #staff", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="ignore", description="ignore a channel, role, or user from the filters", extras={"order": 21, "example": "filter ignore #staff", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(channel="Channel to ignore", role="Role to ignore", user="User to ignore")
     async def filter_ignore(self, ctx: commands.Context, channel: Optional[discord.abc.GuildChannel] = None,
@@ -879,7 +973,7 @@ class Filter(commands.Cog):
             lines.append(f"{target.mention} is now {'ignored' if now else 'filtered again'}.")
         await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
-    @filter_group.command(name="ignored", description="view all channels, roles, and users ignored by the filters", extras={"order": 22, "example": "filter ignored", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="ignored", description="view all channels, roles, and users ignored by the filters", extras={"order": 22, "example": "filter ignored", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def filter_ignored(self, ctx: commands.Context):
         channels, roles = await db.get_filter_exempt(ctx.guild.id)
@@ -890,19 +984,19 @@ class Filter(commands.Cog):
         embed.add_field(name="Users", value=", ".join(f"<@{i}>" for i in users) or "none", inline=False)
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
-    @filter_group.command(name="enable", description="enable a filter module", extras={"order": 14, "example": "filter enable links", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="enable", description="enable a filter module", extras={"order": 14, "example": "filter enable links", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(module="links, invites, caps, spam, crosspost, massmention, emoji, spoilers, newlines or nsfw")
     async def filter_enable(self, ctx: commands.Context, module: str):
         await self._toggle_module(ctx, module, True)
 
-    @filter_group.command(name="disable", description="disable a filter module", extras={"order": 15, "example": "filter disable links", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="disable", description="disable a filter module", extras={"order": 15, "example": "filter disable links", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(module="links, invites, caps, spam, crosspost, massmention, emoji, spoilers, newlines or nsfw")
     async def filter_disable(self, ctx: commands.Context, module: str):
         await self._toggle_module(ctx, module, False)
 
-    @filter_group.command(name="edit", description="configure filters using the interactive dashboard", extras={"order": 1, "example": "filter edit", "perms": "Manage Server"})
+    @filter_group.command(with_app_command=False, name="edit", description="configure filters using the interactive dashboard", extras={"order": 1, "example": "filter edit", "perms": "Manage Server"})
     @commands.has_permissions(manage_guild=True)
     async def filter_edit(self, ctx: commands.Context):
         view = FilterDashboard(self, ctx.author.id, ctx.guild.id)
@@ -934,7 +1028,7 @@ class Filter(commands.Cog):
         await db.set_filter_config(ctx.guild.id, spam=int(value))
         await ctx.send(f"Spam filter: **{'on' if value else 'off'}**")
 
-    @filter_group.command(name="set", hidden=True, description="Change a filter option, e.g. `filter set flood_messages 8`.")
+    @filter_group.command(with_app_command=False, name="set", hidden=True, description="Change a filter option, e.g. `filter set flood_messages 8`.")
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(option="Which setting to change", value="New value (see `filter set` with no value for help)")
     @app_commands.choices(option=[app_commands.Choice(name=k, value=k) for k in FILTER_OPTIONS])
@@ -993,26 +1087,26 @@ class Filter(commands.Cog):
         shown = describe_actions(stored) if kind == "actions" else value.strip()
         await ctx.send(f"✅ `{option}` set to **{shown}**.")
 
-    @filter_group.group(name="exempt", hidden=True, invoke_without_command=True, description="Channels/roles the filter ignores.")
+    @filter_group.group(with_app_command=False, name="exempt", hidden=True, invoke_without_command=True, description="Channels/roles the filter ignores.")
     @commands.has_permissions(manage_guild=True)
     async def filter_exempt(self, ctx: commands.Context):
         await ctx.send("Use `filter exempt channel <#channel>` or `filter exempt role <@role>` (run again to undo).")
 
-    @filter_exempt.command(name="channel", description="Toggle a channel (or category) the filter ignores.")
+    @filter_exempt.command(with_app_command=False, name="channel", description="Toggle a channel (or category) the filter ignores.")
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(channel="Channel or category to exempt (run again to remove)")
     async def filter_exempt_channel(self, ctx: commands.Context, channel: discord.abc.GuildChannel):
         now_exempt = await db.toggle_filter_exempt(ctx.guild.id, "channel", channel.id)
         await ctx.send(f"{channel.mention} is now **{'exempt from' if now_exempt else 'covered by'}** the filter.")
 
-    @filter_exempt.command(name="role", description="Toggle a role the filter ignores.")
+    @filter_exempt.command(with_app_command=False, name="role", description="Toggle a role the filter ignores.")
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(role="Role to exempt (run again to remove)")
     async def filter_exempt_role(self, ctx: commands.Context, role: discord.Role):
         now_exempt = await db.toggle_filter_exempt(ctx.guild.id, "role", role.id)
         await ctx.send(f"{role.mention} is now **{'exempt from' if now_exempt else 'covered by'}** the filter.")
 
-    @filter_group.command(name="resetconfig", hidden=True, description="Reset spam limits and actions to their defaults.")
+    @filter_group.command(with_app_command=False, name="resetconfig", hidden=True, description="Reset spam limits and actions to their defaults.")
     @commands.has_permissions(manage_guild=True)
     async def filter_resetconfig(self, ctx: commands.Context):
         await db.set_filter_config(
@@ -1025,7 +1119,7 @@ class Filter(commands.Cog):
         )
         await ctx.send("✅ Filter limits and actions reset to defaults (blocked words and exemptions were kept).")
 
-    @filter_group.command(name="scan", hidden=True, description="Re-check recent messages in this channel against the current filter.")
+    @filter_group.command(with_app_command=False, name="scan", hidden=True, description="Re-check recent messages in this channel against the current filter.")
     @commands.has_permissions(manage_messages=True)
     @commands.bot_has_permissions(manage_messages=True, moderate_members=True)
     @app_commands.describe(amount="How many recent messages to scan (default 200, max 1000)")
