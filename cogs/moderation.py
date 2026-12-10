@@ -470,6 +470,8 @@ class Moderation(commands.Cog):
     @commands.bot_has_permissions(manage_channels=True)
     @app_commands.describe(target="Use 'all' for every text channel, or leave blank for this channel")
     async def lock(self, ctx: commands.Context, target: str = None):
+        if ctx.interaction:
+            await ctx.interaction.response.defer()
         if target and target.lower() == "all":
             count = 0
             for channel in ctx.guild.text_channels:
@@ -493,6 +495,8 @@ class Moderation(commands.Cog):
     @commands.bot_has_permissions(manage_channels=True)
     @app_commands.describe(target="Use 'all' for every text channel, or leave blank for this channel")
     async def unlock(self, ctx: commands.Context, target: str = None):
+        if ctx.interaction:
+            await ctx.interaction.response.defer()
         if target and target.lower() == "all":
             count = 0
             for channel in ctx.guild.text_channels:
