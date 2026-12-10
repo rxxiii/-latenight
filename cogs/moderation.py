@@ -209,10 +209,9 @@ class Moderation(commands.Cog):
 
     # ---------- strip ----------
 
-    @commands.hybrid_command(name="strip", description="Remove all roles with dangerous permissions from a member.")
+    @commands.command(name="strip", description="Remove all roles with dangerous permissions from a member.")
     @fake_or_real_permission("manage_roles")
     @commands.bot_has_permissions(manage_roles=True)
-    @app_commands.describe(member="Member to strip dangerous roles from", reason="Reason for the action")
     async def strip(self, ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"):
         ok, error = hierarchy_ok(ctx, member)
         if not ok:
