@@ -79,9 +79,64 @@ def _no_pings():
     return discord.AllowedMentions.none()
 
 
+def _parse_hex_color(value):
+    if not value:
+        return None
+    text = str(value).strip().lstrip("#")
+    if text.lower() in ("reset", ""):
+        return None
+    try:
+        return discord.Color(int(text, 16))
+    except (ValueError, TypeError):
+        return None
+
+
+async def _guild_color(guild_id: int, fallback: discord.Color) -> discord.Color:
+    try:
+        row = await db.get_guild_config(guild_id)
+    except Exception:
+        return fallback
+    parsed = _parse_hex_color(row["embed_color"]) if row else None
+    return parsed or fallback
+
+
+async def _forward_mod_log(ctx: commands.Context, embed: discord.Embed):
+    try:
+        row = await db.get_guild_config(ctx.guild.id)
+    except Exception:
+        return
+    channel_id = row["mod_log_channel_id"] if row else None
+    if not channel_id or channel_id == ctx.channel.id:
+        return
+    channel = ctx.guild.get_channel(channel_id)
+    if not channel:
+        return
+    try:
+        await channel.send(embed=embed)
+    except discord.HTTPException:
+        pass
+
+
+async def _require_reason(ctx: commands.Context, reason: str) -> bool:
+    """Returns False (and sends an error) if this server requires a reason
+    for this kind of action and the caller left it at the default."""
+    if reason != "No reason provided":
+        return True
+    try:
+        row = await db.get_guild_config(ctx.guild.id)
+    except Exception:
+        return True
+    if row and row["reason_enforcement"]:
+        await ctx.send("❌ This server requires a reason for that action — add one and try again.")
+        return False
+    return True
+
+
 async def _bleed_embed(ctx: commands.Context, text: str, color: discord.Color):
+    color = await _guild_color(ctx.guild.id, color)
     embed = discord.Embed(description=text, color=color)
     await ctx.send(embed=embed, allowed_mentions=_no_pings())
+    await _forward_mod_log(ctx, embed)
 
 
 class Moderation(commands.Cog):
@@ -165,17 +220,27 @@ class Moderation(commands.Cog):
         delete_history="How much recent message history to delete, e.g. 1d, 7d (optional)",
         reason="Reason for the ban",
     )
-    async def ban(self, ctx: commands.Context, member: discord.Member, delete_history: str = "0s", *, reason: str = "No reason provided"):
+    async def ban(self, ctx: commands.Context, member: discord.Member, delete_history: str = None, *, reason: str = "No reason provided"):
         ok, error = hierarchy_ok(ctx, member)
         if not ok:
             return await ctx.send(error)
+        if not await _require_reason(ctx, reason):
+            return
 
-        try:
-            delete_seconds = int(parse_duration(delete_history).total_seconds())
-        except ValueError:
-            reason = f"{delete_history} {reason}".strip()
-            delete_seconds = 0
-        delete_seconds = max(0, min(delete_seconds, 604800))
+        if delete_history is None:
+            try:
+                config_row = await db.get_guild_config(ctx.guild.id)
+                purge_days = config_row["default_ban_purge_days"] if config_row else 0
+            except Exception:
+                purge_days = 0
+            delete_seconds = max(0, min(int(purge_days or 0) * 86400, 604800))
+        else:
+            try:
+                delete_seconds = int(parse_duration(delete_history).total_seconds())
+            except ValueError:
+                reason = f"{delete_history} {reason}".strip()
+                delete_seconds = 0
+            delete_seconds = max(0, min(delete_seconds, 604800))
 
         await member.ban(reason=f"{ctx.author}: {reason}", delete_message_seconds=delete_seconds)
         await db.log_mod_action(ctx.guild.id, ctx.author.id, "ban", int(time.time()))
@@ -203,6 +268,8 @@ class Moderation(commands.Cog):
         ok, error = hierarchy_ok(ctx, member)
         if not ok:
             return await ctx.send(error)
+        if not await _require_reason(ctx, reason):
+            return
         await member.kick(reason=f"{ctx.author}: {reason}")
         await db.log_mod_action(ctx.guild.id, ctx.author.id, "kick", int(time.time()))
         await _bleed_embed(ctx, f"👢 {ctx.author.mention}: Kicked **{member.display_name}** — {reason}", discord.Color.red())
@@ -245,14 +312,24 @@ class Moderation(commands.Cog):
     @fake_or_real_permission("moderate_members")
     @commands.bot_has_permissions(moderate_members=True)
     @app_commands.describe(member="Member to timeout", duration="e.g. 10m, 2h, 1d", reason="Reason for the timeout")
-    async def timeout_cmd(self, ctx: commands.Context, member: discord.Member, duration: str = "10m", *, reason: str = "No reason provided"):
+    async def timeout_cmd(self, ctx: commands.Context, member: discord.Member, duration: str = None, *, reason: str = "No reason provided"):
         ok, error = hierarchy_ok(ctx, member)
         if not ok:
             return await ctx.send(error)
-        try:
-            delta = parse_duration(duration)
-        except ValueError:
-            return await ctx.send("Duration must end in s/m/h/d/w, e.g. 10m, 2h, 1d")
+        if not await _require_reason(ctx, reason):
+            return
+        if duration is None:
+            try:
+                config_row = await db.get_guild_config(ctx.guild.id)
+                default_seconds = config_row["default_timeout_seconds"] if config_row else 600
+            except Exception:
+                default_seconds = 600
+            delta = datetime.timedelta(seconds=int(default_seconds or 600))
+        else:
+            try:
+                delta = parse_duration(duration)
+            except ValueError:
+                return await ctx.send("Duration must end in s/m/h/d/w, e.g. 10m, 2h, 1d")
         if delta > datetime.timedelta(days=28):
             return await ctx.send("Timeouts can be at most 28 days.")
         await member.timeout(delta, reason=f"{ctx.author}: {reason}")

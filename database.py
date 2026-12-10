@@ -773,6 +773,17 @@ class Database:
             ("antiraid_config", "selfbot_messages", "INTEGER DEFAULT 6"),
             ("antiraid_config", "selfbot_seconds", "INTEGER DEFAULT 8"),
             ("antiraid_config", "selfbot_channels", "INTEGER DEFAULT 3"),
+
+            # Settings dashboard (`,settings`)
+            ("guild_config", "embed_color", "TEXT"),
+            ("guild_config", "server_timezone", "TEXT DEFAULT 'UTC'"),
+            ("guild_config", "reason_enforcement", "INTEGER DEFAULT 0"),
+            ("guild_config", "default_timeout_seconds", "INTEGER DEFAULT 600"),
+            ("guild_config", "default_mute_seconds", "INTEGER DEFAULT 3600"),
+            ("guild_config", "default_jail_seconds", "INTEGER DEFAULT 86400"),
+            ("guild_config", "default_ban_purge_days", "INTEGER DEFAULT 0"),
+            ("guild_config", "jail_message", "TEXT"),
+            ("guild_config", "mod_log_channel_id", "INTEGER"),
         ]
 
         for table, column, coltype in migrations:

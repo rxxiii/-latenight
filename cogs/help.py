@@ -51,6 +51,7 @@ COG_CATEGORY = {
     "VoiceMaster": "Configuration",
     "Welcome": "Configuration",
     "Vault": "Configuration",
+    "Settings": "Configuration",
     "Boosters": "Engagement",
     "Giveaways": "Engagement",
     "Levels": "Engagement",

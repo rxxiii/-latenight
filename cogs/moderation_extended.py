@@ -6,7 +6,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from database import db
-from cogs.moderation import hierarchy_ok
+from cogs.moderation import hierarchy_ok, _require_reason
 
 
 def parse_duration(duration: str) -> datetime.timedelta:
@@ -336,6 +336,8 @@ class ModerationExtended(commands.Cog):
         ok, error = hierarchy_ok(ctx, member)
         if not ok:
             return await ctx.send(error)
+        if not await _require_reason(ctx, reason):
+            return
         row = await db.get_guild_config(ctx.guild.id)
         if not row["jail_role_id"] or not row["jail_channel_id"]:
             return await ctx.send("Run `,setup` first to create the jail role and channel.")
@@ -354,6 +356,10 @@ class ModerationExtended(commands.Cog):
                 jail_until = int(time.time() + delta.total_seconds())
             except ValueError:
                 return await ctx.send("Duration must end in s/m/h/d/w, e.g. 10m, 2h, 1d — or leave it blank.")
+        else:
+            default_seconds = int(row["default_jail_seconds"] or 0)
+            if default_seconds > 0:
+                jail_until = int(time.time() + default_seconds)
 
         previous_roles = [r.id for r in member.roles if r.name != "@everyone" and not r.managed]
         await db.set_jailed(ctx.guild.id, member.id, ",".join(str(r) for r in previous_roles), jail_until)
@@ -370,6 +376,20 @@ class ModerationExtended(commands.Cog):
             await ctx.send(f"⛓️ Jailed **{member}** for `{duration}` — {reason}")
         else:
             await ctx.send(f"⛓️ Jailed **{member}** — {reason}")
+
+        jail_message = row["jail_message"]
+        jail_channel = ctx.guild.get_channel(row["jail_channel_id"])
+        if jail_message and jail_channel:
+            text = (
+                jail_message
+                .replace("{member}", member.mention)
+                .replace("{reason}", reason)
+                .replace("{moderator}", ctx.author.mention)
+            )
+            try:
+                await jail_channel.send(text, allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            except discord.HTTPException:
+                pass
 
     @commands.hybrid_command(name="unjail", description="Release a member from jail and restore their previous roles.")
     @commands.check(staff_check)
