@@ -13,7 +13,10 @@ from database import db
 import re
 
 ON_WORDS = ("on", "enable", "enabled", "true", "yes", "1")
-AVATAR_ACTIONS = ("kick", "ban")
+AVATAR_ACTIONS = ("kick", "ban", "timeout")
+ACTION_LABELS = {"kick": "Kick", "ban": "Ban", "timeout": "Timeout"}
+ACTION_DESCS = {"kick": "Kick offending accounts immediately", "ban": "Ban offending accounts immediately",
+                "timeout": "Timeout offending accounts for 1 hour"}
 
 
 async def _can_manage(ctx: commands.Context) -> bool:
@@ -34,6 +37,454 @@ def _row(row, key, default):
 
 def raid_manager():
     return commands.check(_can_manage)
+
+
+async def member_can_manage(guild: discord.Guild, member: discord.Member) -> bool:
+    if member.guild_permissions.administrator or member.id == guild.owner_id:
+        return True
+    return await db.guard_is_admin(guild.id, member.id, "antiraid")
+
+
+def _action_options(current: str):
+    return [
+        discord.RadioGroupOption(label=ACTION_LABELS[a], value=a, description=ACTION_DESCS[a], default=(current == a))
+        for a in AVATAR_ACTIONS
+    ]
+
+
+# ============================================================
+# UI: modals
+# ============================================================
+
+class AntiraidSetupModal(discord.ui.Modal, title="Anti-Raid Setup"):
+    def __init__(self, cog: "AntiRaid", guild: discord.Guild, config):
+        super().__init__()
+        self.cog = cog
+        self.guild_id = guild.id
+        self.needs_log_channel = not config["log_channel_id"]
+
+        self.create_logs = discord.ui.Checkbox(default=self.needs_log_channel)
+        self.add_item(discord.ui.Label(
+            text="Create protection-logs",
+            description=f"Private #protection-logs under {guild.name}" if self.needs_log_channel else "Log channel already set",
+            component=self.create_logs,
+        ))
+
+        self.modules = discord.ui.CheckboxGroup(required=False, options=[
+            discord.CheckboxGroupOption(
+                label="Mass Join",
+                description=f"Detect and punish raid join waves ({config['massjoin_count']} joins/{config['massjoin_seconds']}s)",
+                value="massjoin", default=bool(config["massjoin"]),
+            ),
+            discord.CheckboxGroupOption(
+                label="Default Avatar", description="Block users joining with no avatar set",
+                value="avatar", default=bool(config["avatar"]),
+            ),
+            discord.CheckboxGroupOption(
+                label="New Accounts",
+                description=f"Block accounts younger than {config['min_account_age_days'] or 7} days old",
+                value="newaccounts", default=config["min_account_age_days"] > 0,
+            ),
+        ])
+        self.add_item(discord.ui.Label(text="Protection Modules", component=self.modules))
+
+        self.punishment = discord.ui.RadioGroup(options=_action_options(config["avatar_action"]))
+        self.add_item(discord.ui.Label(text="Default Punishment", component=self.punishment))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        config = await db.get_antiraid_config(guild.id)
+        fields = {"enabled": 1}
+        picked = set(self.modules.values)
+        fields["massjoin"] = 1 if "massjoin" in picked else 0
+        fields["avatar"] = 1 if "avatar" in picked else 0
+        fields["avatar_action"] = self.punishment.value or "kick"
+        fields["newaccounts_action"] = self.punishment.value or "kick"
+        if "newaccounts" in picked:
+            fields["min_account_age_days"] = config["min_account_age_days"] or 7
+        else:
+            fields["min_account_age_days"] = 0
+
+        if self.create_logs.value and self.needs_log_channel:
+            try:
+                overwrites = {
+                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+                }
+                owner = guild.owner or (guild.get_member(guild.owner_id) if guild.owner_id else None)
+                if owner:
+                    overwrites[owner] = discord.PermissionOverwrite(view_channel=True)
+                for aid in await db.guard_admin_list(guild.id, "antiraid"):
+                    m = guild.get_member(aid)
+                    if m:
+                        overwrites[m] = discord.PermissionOverwrite(view_channel=True)
+                channel = await guild.create_text_channel(
+                    "protection-logs", overwrites=overwrites, reason="Antiraid setup",
+                )
+                fields["log_channel_id"] = channel.id
+            except discord.HTTPException:
+                pass
+
+        await db.set_antiraid_config(guild.id, **fields)
+        fresh = await db.get_antiraid_config(guild.id)
+        view = AntiraidView(self.cog, guild, fresh)
+        await interaction.response.edit_message(view=view)
+
+
+class ToggleModal(discord.ui.Modal):
+    """Simple enabled-only modules: dehoist, unverified bot."""
+
+    def __init__(self, cog: "AntiRaid", guild_id: int, field: str, label: str, desc: str, current: bool):
+        super().__init__(title=label)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.field = field
+        self.enabled = discord.ui.Checkbox(default=current)
+        self.add_item(discord.ui.Label(text="Enabled", description=desc, component=self.enabled))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await db.set_antiraid_config(self.guild_id, **{self.field: 1 if self.enabled.value else 0})
+        config = await db.get_antiraid_config(self.guild_id)
+        view = AntiraidView(self.cog, interaction.guild, config)
+        await interaction.response.edit_message(view=view)
+
+
+class MassJoinModal(discord.ui.Modal, title="Configure Module"):
+    def __init__(self, cog: "AntiRaid", guild_id: int, config):
+        super().__init__()
+        self.cog = cog
+        self.guild_id = guild_id
+        self.enabled = discord.ui.Checkbox(default=bool(config["massjoin"]))
+        self.add_item(discord.ui.Label(text="Enabled", description="Detect and punish raid join waves", component=self.enabled))
+        self.count = discord.ui.TextInput(default=str(config["massjoin_count"]), max_length=3)
+        self.add_item(discord.ui.Label(text="Joins", description="How many joins within the window below trigger raid mode", component=self.count))
+        self.seconds = discord.ui.TextInput(default=str(config["massjoin_seconds"]), max_length=3)
+        self.add_item(discord.ui.Label(text="Time Window (seconds)", description="How many seconds the joins are counted over", component=self.seconds))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            count = max(2, min(int(self.count.value), 100))
+        except ValueError:
+            count = 10
+        try:
+            seconds = max(2, min(int(self.seconds.value), 300))
+        except ValueError:
+            seconds = 10
+        await db.set_antiraid_config(self.guild_id, massjoin=1 if self.enabled.value else 0,
+                                     massjoin_count=count, massjoin_seconds=seconds)
+        config = await db.get_antiraid_config(self.guild_id)
+        view = AntiraidView(self.cog, interaction.guild, config)
+        await interaction.response.edit_message(view=view)
+
+
+class NewAccountsModal(discord.ui.Modal, title="Configure Module"):
+    def __init__(self, cog: "AntiRaid", guild_id: int, config):
+        super().__init__()
+        self.cog = cog
+        self.guild_id = guild_id
+        self.enabled = discord.ui.Checkbox(default=config["min_account_age_days"] > 0)
+        self.add_item(discord.ui.Label(text="Enabled", description="Block accounts below a minimum age", component=self.enabled))
+        self.days = discord.ui.TextInput(default=str(config["min_account_age_days"] or 7), max_length=3)
+        self.add_item(discord.ui.Label(text="Minimum Account Age (days)", component=self.days))
+        self.punishment = discord.ui.RadioGroup(options=_action_options(config["newaccounts_action"]))
+        self.add_item(discord.ui.Label(text="Punishment", component=self.punishment))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            days = max(1, min(int(self.days.value), 365))
+        except ValueError:
+            days = 7
+        await db.set_antiraid_config(
+            self.guild_id, min_account_age_days=days if self.enabled.value else 0,
+            newaccounts_action=self.punishment.value or "kick",
+        )
+        config = await db.get_antiraid_config(self.guild_id)
+        view = AntiraidView(self.cog, interaction.guild, config)
+        await interaction.response.edit_message(view=view)
+
+
+class AvatarModal(discord.ui.Modal, title="Configure Module"):
+    def __init__(self, cog: "AntiRaid", guild_id: int, config):
+        super().__init__()
+        self.cog = cog
+        self.guild_id = guild_id
+        self.enabled = discord.ui.Checkbox(default=bool(config["avatar"]))
+        self.add_item(discord.ui.Label(text="Enabled", description="Block users joining with no avatar set", component=self.enabled))
+        self.punishment = discord.ui.RadioGroup(options=_action_options(config["avatar_action"]))
+        self.add_item(discord.ui.Label(text="Punishment", component=self.punishment))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await db.set_antiraid_config(self.guild_id, avatar=1 if self.enabled.value else 0,
+                                     avatar_action=self.punishment.value or "kick")
+        config = await db.get_antiraid_config(self.guild_id)
+        view = AntiraidView(self.cog, interaction.guild, config)
+        await interaction.response.edit_message(view=view)
+
+
+class UsernameModal(discord.ui.Modal, title="Configure Module"):
+    def __init__(self, cog: "AntiRaid", guild_id: int, config):
+        super().__init__()
+        self.cog = cog
+        self.guild_id = guild_id
+        self.enabled = discord.ui.Checkbox(default=bool(_row(config, "username", 0)))
+        self.add_item(discord.ui.Label(
+            text="Enabled", description="Punish filtered words in a joining member's username (manage the list with `antiraid words`)",
+            component=self.enabled,
+        ))
+        self.punishment = discord.ui.RadioGroup(options=_action_options(_row(config, "username_action", "kick")))
+        self.add_item(discord.ui.Label(text="Punishment", component=self.punishment))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await db.set_antiraid_config(self.guild_id, username=1 if self.enabled.value else 0,
+                                     username_action=self.punishment.value or "kick")
+        config = await db.get_antiraid_config(self.guild_id)
+        view = AntiraidView(self.cog, interaction.guild, config)
+        await interaction.response.edit_message(view=view)
+
+
+class MassMentionModal(discord.ui.Modal, title="Configure Module"):
+    def __init__(self, cog: "AntiRaid", guild_id: int, config):
+        super().__init__()
+        self.cog = cog
+        self.guild_id = guild_id
+        self.enabled = discord.ui.Checkbox(default=bool(config["massmention"]))
+        self.add_item(discord.ui.Label(text="Enabled", description="Detect and punish users sending mass mentions", component=self.enabled))
+        self.limit = discord.ui.TextInput(default=str(config["massmention_limit"]), max_length=3)
+        self.add_item(discord.ui.Label(text="Mention Limit", description="Mentions in one message before punishing", component=self.limit))
+        self.punishment = discord.ui.RadioGroup(options=_action_options(config["massmention_action"]))
+        self.add_item(discord.ui.Label(text="Punishment", component=self.punishment))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            limit = max(2, min(int(self.limit.value), 100))
+        except ValueError:
+            limit = 10
+        await db.set_antiraid_config(self.guild_id, massmention=1 if self.enabled.value else 0,
+                                     massmention_limit=limit, massmention_action=self.punishment.value or "ban")
+        config = await db.get_antiraid_config(self.guild_id)
+        view = AntiraidView(self.cog, interaction.guild, config)
+        await interaction.response.edit_message(view=view)
+
+
+class SelfbotModal(discord.ui.Modal, title="Configure Module"):
+    def __init__(self, cog: "AntiRaid", guild_id: int, config):
+        super().__init__()
+        self.cog = cog
+        self.guild_id = guild_id
+        self.enabled = discord.ui.Checkbox(default=bool(_row(config, "selfbot", 1)))
+        self.add_item(discord.ui.Label(text="Enabled", description="Detect selfbot / user-token / rogue-bot spam raids", component=self.enabled))
+        self.punishment = discord.ui.RadioGroup(options=_action_options(_row(config, "selfbot_action", "ban")))
+        self.add_item(discord.ui.Label(text="Punishment", component=self.punishment))
+        self.messages = discord.ui.TextInput(default=str(_row(config, "selfbot_messages", 6)), max_length=2)
+        self.add_item(discord.ui.Label(text="Messages", description="Messages within the window that look like a spam burst", component=self.messages))
+        self.seconds = discord.ui.TextInput(default=str(_row(config, "selfbot_seconds", 8)), max_length=2)
+        self.add_item(discord.ui.Label(text="Time Window (seconds)", component=self.seconds))
+        self.channels = discord.ui.TextInput(default=str(_row(config, "selfbot_channels", 3)), max_length=2)
+        self.add_item(discord.ui.Label(text="Channels", description="Different channels hit within the window", component=self.channels))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            messages = max(3, min(int(self.messages.value), 50))
+        except ValueError:
+            messages = 6
+        try:
+            seconds = max(2, min(int(self.seconds.value), 60))
+        except ValueError:
+            seconds = 8
+        try:
+            channels = max(2, min(int(self.channels.value), 20))
+        except ValueError:
+            channels = 3
+        await db.set_antiraid_config(
+            self.guild_id, selfbot=1 if self.enabled.value else 0, selfbot_action=self.punishment.value or "ban",
+            selfbot_messages=messages, selfbot_seconds=seconds, selfbot_channels=channels,
+        )
+        config = await db.get_antiraid_config(self.guild_id)
+        view = AntiraidView(self.cog, interaction.guild, config)
+        await interaction.response.edit_message(view=view)
+
+
+class LogChannelModal(discord.ui.Modal, title="Log Channel"):
+    def __init__(self, cog: "AntiRaid", guild_id: int, current_id: Optional[int]):
+        super().__init__()
+        self.cog = cog
+        self.guild_id = guild_id
+        self.select = discord.ui.ChannelSelect(
+            placeholder="Make a selection",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+            required=False,
+            default_values=[discord.Object(id=current_id, type=discord.TextChannel)] if current_id else [],
+        )
+        self.add_item(discord.ui.Label(text="Log Channel", description="Channel for antiraid alerts and logs", component=self.select))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        values = self.select.values
+        await db.set_antiraid_config(self.guild_id, log_channel_id=values[0].id if values else None)
+        config = await db.get_antiraid_config(self.guild_id)
+        view = AntiraidView(self.cog, interaction.guild, config)
+        await interaction.response.edit_message(view=view)
+
+
+# ============================================================
+# UI: view
+# ============================================================
+
+class AntiraidView(discord.ui.LayoutView):
+    def __init__(self, cog: "AntiRaid", guild: discord.Guild, config):
+        super().__init__(timeout=300)
+        self.cog = cog
+
+        container = discord.ui.Container()
+        container.add_item(discord.ui.TextDisplay(
+            f"🛡️ **Anti-Raid Configuration**\nAnti-raid protection is currently "
+            f"**{'Enabled' if config['enabled'] else 'Disabled'}**"
+            + (" · 🔴 raid mode ACTIVE" if config["raid_mode"] else "")
+        ))
+        container.add_item(discord.ui.Separator())
+
+        setup_text = discord.ui.TextDisplay(
+            "**Quick Setup**\nCreate a protection-logs channel, enable Mass Join + Default Avatar + "
+            "New Accounts, and pick a default punishment."
+        )
+        setup_btn = discord.ui.Button(label="Set Up", style=discord.ButtonStyle.primary)
+
+        async def _setup(interaction: discord.Interaction):
+            fresh = await db.get_antiraid_config(interaction.guild.id)
+            await interaction.response.send_modal(AntiraidSetupModal(self.cog, interaction.guild, fresh))
+
+        setup_btn.callback = _setup
+        container.add_item(discord.ui.Section(setup_text, accessory=setup_btn))
+        container.add_item(discord.ui.Separator())
+
+        rows = [
+            ("Mass Join", f"{'Enabled' if config['massjoin'] else 'Disabled'} · {config['massjoin_count']} joins/{config['massjoin_seconds']}s", MassJoinModal),
+            ("New Accounts", (f"Enabled · {config['min_account_age_days']}d → {config['newaccounts_action']}" if config['min_account_age_days'] > 0 else "Disabled"), NewAccountsModal),
+            ("Default Avatar", f"{'Enabled' if config['avatar'] else 'Disabled'} · {config['avatar_action']}", AvatarModal),
+            ("Username Filter", f"{'Enabled' if _row(config, 'username', 0) else 'Disabled'} · {_row(config, 'username_action', 'kick')}", UsernameModal),
+            ("Mass Mention", f"{'Enabled' if config['massmention'] else 'Disabled'} · {config['massmention_limit']}+ → {config['massmention_action']}", MassMentionModal),
+            ("Selfbot/Token Spam", f"{'Enabled' if _row(config, 'selfbot', 1) else 'Disabled'} · {_row(config, 'selfbot_action', 'ban')}", SelfbotModal),
+        ]
+        for label, status, modal_cls in rows:
+            text = discord.ui.TextDisplay(f"**{label}**\n{status}")
+            btn = discord.ui.Button(label="Edit", style=discord.ButtonStyle.secondary)
+
+            async def _open(interaction: discord.Interaction, cls=modal_cls):
+                fresh = await db.get_antiraid_config(interaction.guild.id)
+                await interaction.response.send_modal(cls(self.cog, interaction.guild.id, fresh))
+
+            btn.callback = _open
+            container.add_item(discord.ui.Section(text, accessory=btn))
+
+        for field, label, desc in (
+            ("dehoist", "Dehoist", "Strip leading symbols from display names on join"),
+            ("unverifiedbot", "Unverified Bot Block", "Kick bots that aren't Discord-verified on join"),
+        ):
+            enabled = bool(_row(config, field, 0))
+            text = discord.ui.TextDisplay(f"**{label}**\n{'Enabled' if enabled else 'Disabled'}")
+            btn = discord.ui.Button(label="Edit", style=discord.ButtonStyle.secondary)
+
+            async def _open(interaction: discord.Interaction, f=field, lbl=label, d=desc):
+                fresh = await db.get_antiraid_config(interaction.guild.id)
+                await interaction.response.send_modal(ToggleModal(self.cog, interaction.guild.id, f, lbl, d, bool(_row(fresh, f, 0))))
+
+            btn.callback = _open
+            container.add_item(discord.ui.Section(text, accessory=btn))
+
+        logch = f"<#{config['log_channel_id']}>" if config["log_channel_id"] else "None"
+        log_text = discord.ui.TextDisplay(f"**Log Channel**\n{logch}")
+        log_btn = discord.ui.Button(label="Edit", style=discord.ButtonStyle.secondary)
+
+        async def _edit_log(interaction: discord.Interaction):
+            fresh = await db.get_antiraid_config(interaction.guild.id)
+            await interaction.response.send_modal(LogChannelModal(self.cog, interaction.guild.id, fresh["log_channel_id"]))
+
+        log_btn.callback = _edit_log
+        container.add_item(discord.ui.Section(log_text, accessory=log_btn))
+
+        self.add_item(container)
+
+        toggle = discord.ui.Button(
+            label="Disable" if config["enabled"] else "Enable",
+            style=discord.ButtonStyle.danger if config["enabled"] else discord.ButtonStyle.success,
+        )
+
+        async def _toggle(interaction: discord.Interaction):
+            fresh = await db.get_antiraid_config(interaction.guild.id)
+            new = 0 if fresh["enabled"] else 1
+            await db.set_antiraid_config(interaction.guild.id, enabled=new)
+            updated = await db.get_antiraid_config(interaction.guild.id)
+            view = AntiraidView(self.cog, interaction.guild, updated)
+            await interaction.response.edit_message(view=view)
+
+        toggle.callback = _toggle
+        row = discord.ui.ActionRow()
+        row.add_item(toggle)
+        self.add_item(row)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            return False
+        if await member_can_manage(interaction.guild, interaction.user):
+            return True
+        await interaction.response.send_message("You don't have permission to manage antiraid.", ephemeral=True)
+        return False
+
+
+class AntiraidEntryView(discord.ui.LayoutView):
+    """First screen shown by `antiraid edit`: a short prompt with a button
+    into the setup wizard, a one-click quick-enable, and the full menu."""
+
+    def __init__(self, cog: "AntiRaid", guild: discord.Guild, config):
+        super().__init__(timeout=300)
+        self.cog = cog
+
+        container = discord.ui.Container()
+        container.add_item(discord.ui.TextDisplay(
+            f"⚠️ **Set up anti-raid**\nSet up anti-raid for **{guild.name}**? Choose whether to create "
+            f"protection logs, which modules to enable, and the default punishment."
+        ))
+        self.add_item(container)
+
+        setup_btn = discord.ui.Button(label="Set Up Anti-Raid", style=discord.ButtonStyle.primary)
+
+        async def _setup(interaction: discord.Interaction):
+            fresh = await db.get_antiraid_config(interaction.guild.id)
+            await interaction.response.send_modal(AntiraidSetupModal(self.cog, interaction.guild, fresh))
+
+        setup_btn.callback = _setup
+
+        quick_btn = discord.ui.Button(label="Quick Enable", style=discord.ButtonStyle.secondary)
+
+        async def _quick(interaction: discord.Interaction):
+            await db.set_antiraid_config(interaction.guild.id, enabled=1, massjoin=1, avatar=1, unverifiedbot=1)
+            fresh = await db.get_antiraid_config(interaction.guild.id)
+            view = AntiraidView(self.cog, interaction.guild, fresh)
+            await interaction.response.edit_message(view=view)
+
+        quick_btn.callback = _quick
+
+        menu_btn = discord.ui.Button(label="Advanced Settings", style=discord.ButtonStyle.secondary)
+
+        async def _menu(interaction: discord.Interaction):
+            fresh = await db.get_antiraid_config(interaction.guild.id)
+            view = AntiraidView(self.cog, interaction.guild, fresh)
+            await interaction.response.edit_message(view=view)
+
+        menu_btn.callback = _menu
+
+        row = discord.ui.ActionRow()
+        row.add_item(setup_btn)
+        row.add_item(quick_btn)
+        row.add_item(menu_btn)
+        self.add_item(row)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            return False
+        if await member_can_manage(interaction.guild, interaction.user):
+            return True
+        await interaction.response.send_message("You don't have permission to manage antiraid.", ephemeral=True)
+        return False
 
 
 class AntiRaid(commands.Cog):
@@ -336,10 +787,12 @@ class AntiRaid(commands.Cog):
     @antiraid.command(name="edit", aliases=["setup"], description="configure any antiraid protection module or set up anti-raid", extras={"order": 11, "example": "antiraid edit", "perms": "Server Owner, Administrator, Antiraid Admin"})
     @raid_manager()
     async def antiraid_edit(self, ctx: commands.Context):
-        await db.set_antiraid_config(ctx.guild.id, enabled=1, massjoin=1, avatar=1, unverifiedbot=1)
-        await ctx.send("🛡️ Antiraid set up: enabled with mass-join detection, no-avatar filter and unverified-bot block. "
-                       "Tune with `antiraid <module> ...` (see the command list).")
-        await ctx.invoke(self.antiraid_config)
+        config = await db.get_antiraid_config(ctx.guild.id)
+        if config["enabled"]:
+            view = AntiraidView(self, ctx.guild, config)
+        else:
+            view = AntiraidEntryView(self, ctx.guild, config)
+        await ctx.send(view=view)
 
     @antiraid.group(name="whitelist", aliases=["wl"], invoke_without_command=True, description="allows users to bypass the antiraid system", extras={"order": 19, "example": "antiraid whitelist add @user", "perms": "Server Owner, Administrator, Antiraid Admin"})
     @raid_manager()
@@ -392,6 +845,8 @@ class AntiRaid(commands.Cog):
         try:
             if action == "ban":
                 await member.guild.ban(member, reason=reason, delete_message_seconds=0)
+            elif action == "timeout":
+                await member.timeout(discord.utils.utcnow() + datetime.timedelta(hours=1), reason=reason)
             else:
                 await member.kick(reason=reason)
         except discord.HTTPException:
