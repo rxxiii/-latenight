@@ -471,31 +471,34 @@ class Moderation(commands.Cog):
         return locked_roles, staff_roles, bot_role
 
     async def _apply_lock(self, channel: discord.TextChannel):
+        # Build the whole new overwrite set and push it in ONE API call
+        # (channel.edit(overwrites=...)) instead of one set_permissions()
+        # call per role/member — looping calls here routinely hit Discord's
+        # per-channel permission rate limit on servers with many staff
+        # members, which could make /lock take many minutes (or outlast the
+        # interaction's 15-minute follow-up window) to finish.
         locked_roles, staff_roles, bot_role = await self._lock_roles(channel.guild)
-        everyone = channel.overwrites_for(channel.guild.default_role)
-        everyone.send_messages = False
-        await channel.set_permissions(channel.guild.default_role, overwrite=everyone)
+        overwrites = dict(channel.overwrites)
+
+        everyone_ow = overwrites.get(channel.guild.default_role) or discord.PermissionOverwrite()
+        everyone_ow.send_messages = False
+        overwrites[channel.guild.default_role] = everyone_ow
+
         for role in locked_roles:
-            overwrite = channel.overwrites_for(role)
-            overwrite.send_messages = False
-            try:
-                await channel.set_permissions(role, overwrite=overwrite)
-            except discord.HTTPException:
-                pass
+            ow = overwrites.get(role) or discord.PermissionOverwrite()
+            ow.send_messages = False
+            overwrites[role] = ow
+
         for role in staff_roles:
-            overwrite = channel.overwrites_for(role)
-            overwrite.send_messages = True
-            try:
-                await channel.set_permissions(role, overwrite=overwrite)
-            except discord.HTTPException:
-                pass
+            ow = overwrites.get(role) or discord.PermissionOverwrite()
+            ow.send_messages = True
+            overwrites[role] = ow
+
         if bot_role and bot_role != channel.guild.default_role:
-            overwrite = channel.overwrites_for(bot_role)
-            overwrite.send_messages = True
-            try:
-                await channel.set_permissions(bot_role, overwrite=overwrite)
-            except discord.HTTPException:
-                pass
+            ow = overwrites.get(bot_role) or discord.PermissionOverwrite()
+            ow.send_messages = True
+            overwrites[bot_role] = ow
+
         staff_role_ids = {r.id for r in staff_roles}
         for member in channel.guild.members:
             if member.bot and member.id == self.bot.user.id:
@@ -504,15 +507,16 @@ class Moderation(commands.Cog):
                 should_allow = any(r.id in staff_role_ids for r in member.roles)
             if not should_allow:
                 continue
-            try:
-                overwrite = channel.overwrites_for(member)
-                overwrite.send_messages = True
-                await channel.set_permissions(member, overwrite=overwrite)
-            except discord.HTTPException:
-                pass
+            ow = overwrites.get(member) or discord.PermissionOverwrite()
+            ow.send_messages = True
+            overwrites[member] = ow
+
+        await channel.edit(overwrites=overwrites, reason="Channel locked")
 
     async def _apply_unlock(self, channel: discord.TextChannel):
         locked_roles, staff_roles, bot_role = await self._lock_roles(channel.guild)
+        overwrites = dict(channel.overwrites)
+
         roles = [channel.guild.default_role, *locked_roles, *staff_roles]
         if bot_role and bot_role != channel.guild.default_role:
             roles.append(bot_role)
@@ -521,12 +525,10 @@ class Moderation(commands.Cog):
             if role.id in seen:
                 continue
             seen.add(role.id)
-            overwrite = channel.overwrites_for(role)
-            overwrite.send_messages = None
-            try:
-                await channel.set_permissions(role, overwrite=overwrite)
-            except discord.HTTPException:
-                pass
+            ow = overwrites.get(role) or discord.PermissionOverwrite()
+            ow.send_messages = None
+            overwrites[role] = ow
+
         staff_role_ids = {r.id for r in staff_roles}
         for member in channel.guild.members:
             if member.bot and member.id == self.bot.user.id:
@@ -535,12 +537,11 @@ class Moderation(commands.Cog):
                 should_clear = any(r.id in staff_role_ids for r in member.roles)
             if not should_clear:
                 continue
-            try:
-                overwrite = channel.overwrites_for(member)
-                overwrite.send_messages = None
-                await channel.set_permissions(member, overwrite=overwrite)
-            except discord.HTTPException:
-                pass
+            ow = overwrites.get(member) or discord.PermissionOverwrite()
+            ow.send_messages = None
+            overwrites[member] = ow
+
+        await channel.edit(overwrites=overwrites, reason="Channel unlocked")
 
     @commands.hybrid_command(name="lock", description="Lock the current channel, or use 'all' to lock every text channel. Staff roles stay able to type.")
     @commands.has_permissions(manage_channels=True)

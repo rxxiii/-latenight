@@ -735,7 +735,7 @@ class Vault(commands.Cog):
                 file=discord.File(io.BytesIO("\n".join(str(u) for u in users).encode()), filename="notify_list.txt"))
         await ctx.send(f"🔔 **{len(users)}** opted in:\n{text}", allowed_mentions=discord.AllowedMentions.none())
 
-    @notify.command(name="add", description="[Bot owner] Add member(s) who asked to be on the notify list. Separate several IDs with commas (max 25).")
+    @notify.command(name="add", description="[Bot owner] Add members who asked to join the notify list (comma-separated, max 25).")
     @commands.is_owner()
     @app_commands.describe(members="Member IDs or mentions, separated by commas")
     async def notify_add(self, ctx: commands.Context, *, members: str):
