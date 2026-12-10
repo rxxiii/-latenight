@@ -37,8 +37,16 @@ CLASSIFY_PROMPT = (
     "this regardless of context), or other content that would violate Discord's "
     "Terms of Service (e.g. content promoting self-harm, illegal content, or "
     "extreme real-world violence). Err on the side of flagging borderline nudity. "
+    "If this is a video: it may start completely normal/safe and then cut or "
+    "transition to violating content partway through, near the end, or only for "
+    "a brief moment — a bait-and-switch is a common way people try to sneak this "
+    "past a filter. Watch and consider the ENTIRE video from start to finish, "
+    "not just the first few seconds or the thumbnail-like opening shot. Flag it "
+    "if ANY portion at ANY point in the timeline violates the policy above, even "
+    "if the rest of the video is completely fine. "
     "Respond ONLY with compact JSON in this exact shape, nothing else: "
-    '{"flagged": true or false, "category": "gore" or "nudity" or "pornography" or "other_violation" or "none", "reason": "brief reason"}'
+    '{"flagged": true or false, "category": "gore" or "nudity" or "pornography" or "other_violation" or "none", '
+    '"reason": "brief reason, including roughly when in the video (start/middle/end) the violation occurs, if any"}'
 )
 
 
@@ -197,6 +205,13 @@ class ContentFilter(commands.Cog):
                 return None  # couldn't upload/process in time — skipped, not flagged
             file_uri, file_name = uploaded
             media_part = {"file_data": {"mime_type": mime_type, "file_uri": file_uri}}
+
+        if mime_type.startswith("video/"):
+            # Gemini samples video at 1 frame/sec by default. Bump that to 2/sec
+            # so a quick cut to bad content partway through a short clip (the
+            # "starts normal, switches partway" trick) isn't more likely to land
+            # between sampled frames.
+            media_part["video_metadata"] = {"fps": 2}
 
         payload = {
             "contents": [{
