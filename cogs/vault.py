@@ -696,13 +696,13 @@ class Vault(commands.Cog):
 
     @commands.hybrid_group(name="notify", invoke_without_command=True,
                            description="Opt-in list: members who want a DM with a new invite if the server is lost.",
-                           extras={"example": "notify setup #announcements", "perms": "Administrator"})
-    @commands.check(_is_admin)
+                           extras={"example": "notify setup #announcements", "perms": "Bot owner"})
+    @commands.is_owner()
     async def notify(self, ctx: commands.Context):
         await ctx.send_help(ctx.command)
 
-    @notify.command(name="setup", description="Post the opt-in button members press to join the notify list.")
-    @commands.check(_is_admin)
+    @notify.command(name="setup", description="[Bot owner] Post the opt-in button members press to join the notify list.")
+    @commands.is_owner()
     @commands.bot_has_permissions(send_messages=True, embed_links=True)
     async def notify_setup(self, ctx: commands.Context, channel: discord.TextChannel):
         await db.set_notify_config(ctx.guild.id, ctx.guild.owner_id, ctx.guild.name)
@@ -718,8 +718,8 @@ class Vault(commands.Cog):
             return await ctx.send("I can't post in that channel.")
         await style.ok(ctx, f"Opt-in button posted in {channel.mention}.")
 
-    @notify.command(name="list", description="Show who is on the opt-in notify list.")
-    @commands.check(_is_admin)
+    @notify.command(name="list", description="[Bot owner] Show who is on the opt-in notify list.")
+    @commands.is_owner()
     async def notify_list_cmd(self, ctx: commands.Context):
         users = await db.notify_list(ctx.guild.id)
         if not users:
@@ -735,8 +735,8 @@ class Vault(commands.Cog):
                 file=discord.File(io.BytesIO("\n".join(str(u) for u in users).encode()), filename="notify_list.txt"))
         await ctx.send(f"🔔 **{len(users)}** opted in:\n{text}", allowed_mentions=discord.AllowedMentions.none())
 
-    @notify.command(name="add", description="Add member(s) who asked to be on the notify list. Separate several IDs with commas (max 25).")
-    @commands.check(_is_admin)
+    @notify.command(name="add", description="[Bot owner] Add member(s) who asked to be on the notify list. Separate several IDs with commas (max 25).")
+    @commands.is_owner()
     @app_commands.describe(members="Member IDs or mentions, separated by commas")
     async def notify_add(self, ctx: commands.Context, *, members: str):
         ids = list(dict.fromkeys(int(x) for x in re.findall(r"\d{15,20}", members)))
@@ -764,16 +764,16 @@ class Vault(commands.Cog):
         parts.append("Only add people who've asked to be on it.")
         await ctx.send(" ".join(parts))
 
-    @notify.command(name="remove", description="Remove a member from the notify list.")
-    @commands.check(_is_admin)
+    @notify.command(name="remove", description="[Bot owner] Remove a member from the notify list.")
+    @commands.is_owner()
     async def notify_remove(self, ctx: commands.Context, user: discord.User):
         if user.id not in await db.notify_list(ctx.guild.id):
             return await ctx.send("They aren't on the list.")
         await db.notify_toggle(ctx.guild.id, user.id)
         await style.ok(ctx, "Removed.")
 
-    @notify.command(name="count", description="How many members are on the notify list.")
-    @commands.check(_is_admin)
+    @notify.command(name="count", description="[Bot owner] How many members are on the notify list.")
+    @commands.is_owner()
     async def notify_count(self, ctx: commands.Context):
         await ctx.send(f"🔔 **{len(await db.notify_list(ctx.guild.id))}** member(s) have opted in.")
 
