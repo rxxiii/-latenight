@@ -7,6 +7,7 @@ from discord.ext import commands, tasks
 
 from database import db
 from cogs.fakeperms import fake_or_real_permission
+from cogs import style
 
 OWNER_USER_ID = int(__import__("os").getenv("OWNER_USER_ID", "0"))
 
@@ -14,16 +15,16 @@ OWNER_USER_ID = int(__import__("os").getenv("OWNER_USER_ID", "0"))
 async def _check_bot_can_ban(ctx, member: discord.Member) -> bool:
     me = ctx.guild.me
     if me is None:
-        await ctx.send("❌ I couldn't determine my permissions in this server.")
+        await style.err(ctx, "I couldn't determine my permissions in this server.")
         return False
     if not me.guild_permissions.ban_members:
-        await ctx.send("❌ I need the **Ban Members** permission.")
+        await style.err(ctx, "I need the **Ban Members** permission.")
         return False
     if member.id == ctx.guild.owner_id:
-        await ctx.send("❌ I can't ban the server owner.")
+        await style.err(ctx, "I can't ban the server owner.")
         return False
     if member.id == me.id:
-        await ctx.send("❌ I can't ban myself.")
+        await style.err(ctx, "I can't ban myself.")
         return False
     if member.top_role >= me.top_role:
         await ctx.send(
@@ -127,7 +128,7 @@ async def _require_reason(ctx: commands.Context, reason: str) -> bool:
     except Exception:
         return True
     if row and row["reason_enforcement"]:
-        await ctx.send("❌ This server requires a reason for that action — add one and try again.")
+        await style.err(ctx, "This server requires a reason for that action — add one and try again.")
         return False
     return True
 
@@ -171,17 +172,17 @@ class Moderation(commands.Cog):
             )
 
         if ctx.author.id != OWNER_USER_ID:
-            return await ctx.send("❌ You are not authorized to use this command.")
+            return await style.err(ctx, "You are not authorized to use this command.")
 
         me = ctx.guild.me
         if me is None:
-            return await ctx.send("❌ I couldn't determine my member information.")
+            return await style.err(ctx, "I couldn't determine my member information.")
 
         if role.is_default():
-            return await ctx.send("❌ I can't assign the `@everyone` role.")
+            return await style.err(ctx, "I can't assign the `@everyone` role.")
 
         if role.managed:
-            return await ctx.send("❌ I can't assign a managed/integration role.")
+            return await style.err(ctx, "I can't assign a managed/integration role.")
 
         if role >= me.top_role:
             return await ctx.send(
@@ -190,7 +191,7 @@ class Moderation(commands.Cog):
             )
 
         if member.id == me.id:
-            return await ctx.send("❌ I can't assign a role to myself.")
+            return await style.err(ctx, "I can't assign a role to myself.")
 
         try:
             await member.add_roles(
@@ -203,7 +204,7 @@ class Moderation(commands.Cog):
                 "the role I'm trying to assign."
             )
         except discord.HTTPException as e:
-            return await ctx.send(f"❌ Discord returned an error: `{e}`")
+            return await style.err(ctx, f"Discord returned an error: `{e}`")
 
         await ctx.send(
             f"✅ Added {role.mention} to {member.mention}.",
@@ -258,7 +259,7 @@ class Moderation(commands.Cog):
             return await ctx.send("This user is hardbanned. Use `,hardban remove` first if you're sure you want to unban them.")
         user = discord.Object(id=int(user_id))
         await ctx.guild.unban(user)
-        await ctx.send(f"✅ Unbanned user `{user_id}`.")
+        await style.ok(ctx, f"Unbanned user `{user_id}`.")
 
     @commands.hybrid_command(name="kick", description="Kick a member from the server.")
     @fake_or_real_permission("kick_members")
@@ -291,8 +292,7 @@ class Moderation(commands.Cog):
             and any(getattr(r.permissions, p, False) for p, _, _ in PROTECTED_PERMS)
         ]
         if not bad_roles:
-            return await ctx.send(f"{member.mention} doesn't have any roles with dangerous permissions.",
-                                  allowed_mentions=_no_pings())
+            return await style.send(ctx, f"{member.mention} doesn't have any roles with dangerous permissions.")
 
         try:
             await member.remove_roles(*bad_roles, reason=f"{ctx.author}: {reason}")
@@ -355,7 +355,7 @@ class Moderation(commands.Cog):
             return await ctx.send(error)
         await db.add_warning(ctx.guild.id, member.id, ctx.author.id, reason)
         await db.log_mod_action(ctx.guild.id, ctx.author.id, "warn", int(time.time()))
-        await ctx.send(f"⚠️ Warned **{member.display_name}** — {reason}", allowed_mentions=_no_pings())
+        await style.send(ctx, f"Warned **{member.display_name}** — {reason}", style.COLOR_WARN)
         try:
             await member.send(f"You were warned in **{ctx.guild.name}**: {reason}")
         except discord.Forbidden:
@@ -379,7 +379,7 @@ class Moderation(commands.Cog):
     @app_commands.describe(member="Member whose warnings to clear")
     async def clearwarnings(self, ctx: commands.Context, member: discord.Member):
         await db.clear_warnings(ctx.guild.id, member.id)
-        await ctx.send(f"Cleared warnings for **{member}**.")
+        await style.ok(ctx, f"Cleared warnings for **{member}**.")
 
     # ---------- nickname ----------
 
@@ -393,9 +393,9 @@ class Moderation(commands.Cog):
             return await ctx.send(error)
         await member.edit(nick=new_nickname, reason=f"Changed by {ctx.author}")
         if new_nickname:
-            await ctx.send(f"Nickname for {member.mention} set to **{new_nickname}**.")
+            await style.ok(ctx, f"Nickname for {member.mention} set to **{new_nickname}**.")
         else:
-            await ctx.send(f"Nickname for {member.mention} reset.")
+            await style.ok(ctx, f"Nickname for {member.mention} reset.")
 
     @commands.hybrid_command(name="forcenickname", aliases=["fn"], description="Lock a member's nickname — reverts it if they try to change it.")
     @commands.has_permissions(manage_nicknames=True)
@@ -416,7 +416,7 @@ class Moderation(commands.Cog):
                 await member.edit(nick=None, reason=f"Forced nickname removed by {ctx.author}")
             except discord.HTTPException:
                 pass
-            return await ctx.send(f"🔓 Removed {member.mention}'s forced nickname — it's back to normal.")
+            return await style.ok(ctx, f"Removed {member.mention}'s forced nickname — it's back to normal.")
         if not new_nickname:
             new_nickname = member.nick or member.name
         new_nickname = new_nickname.strip()
@@ -429,7 +429,7 @@ class Moderation(commands.Cog):
         except discord.HTTPException:
             await db.remove_forced_nickname(ctx.guild.id, member.id)
             return await ctx.send("I couldn't change their nickname (is their role above mine?).")
-        await ctx.send(f"🔒 {member.mention}'s nickname is locked to **{new_nickname}**. Run `fn` on them again to remove it.")
+        await style.ok(ctx, f"{member.mention}'s nickname is locked to **{new_nickname}**. Run `fn` on them again to remove it.")
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
@@ -557,7 +557,7 @@ class Moderation(commands.Cog):
                     count += 1
                 except discord.HTTPException:
                     pass
-            return await ctx.send(f"🔒 Locked {count} text channel(s). Every non-staff role is blocked from typing; bound staff roles remain allowed.")
+            return await style.send(ctx, f"Locked {count} text channel(s). Every non-staff role is blocked from typing; bound staff roles remain allowed.", style.COLOR_DANGER)
         channel = ctx.channel
         if target:
             try:
@@ -565,7 +565,7 @@ class Moderation(commands.Cog):
             except commands.BadArgument:
                 return await ctx.send(f"Couldn't find a channel matching `{target}`.")
         await self._apply_lock(channel)
-        await ctx.send(f"🔒 Locked {channel.mention}. Every non-staff role is blocked from typing; bound staff roles remain allowed.")
+        await style.send(ctx, f"Locked {channel.mention}. Every non-staff role is blocked from typing; bound staff roles remain allowed.", style.COLOR_DANGER)
 
     @commands.hybrid_command(name="unlock", description="Unlock the current channel, or use 'all' to unlock every text channel.")
     @commands.has_permissions(manage_channels=True)
@@ -582,7 +582,7 @@ class Moderation(commands.Cog):
                     count += 1
                 except discord.HTTPException:
                     pass
-            return await ctx.send(f"🔓 Unlocked {count} text channel(s).")
+            return await style.ok(ctx, f"Unlocked {count} text channel(s).")
         channel = ctx.channel
         if target:
             try:
@@ -590,7 +590,7 @@ class Moderation(commands.Cog):
             except commands.BadArgument:
                 return await ctx.send(f"Couldn't find a channel matching `{target}`.")
         await self._apply_unlock(channel)
-        await ctx.send(f"🔓 Unlocked {channel.mention}.")
+        await style.ok(ctx, f"Unlocked {channel.mention}.")
 
     @commands.hybrid_command(name="slowmode", description="Set slowmode delay for this channel (seconds).")
     @commands.has_permissions(manage_channels=True)
@@ -598,7 +598,7 @@ class Moderation(commands.Cog):
     @app_commands.describe(seconds="Delay in seconds (0 to disable, max 21600)")
     async def slowmode(self, ctx: commands.Context, seconds: commands.Range[int, 0, 21600]):
         await ctx.channel.edit(slowmode_delay=seconds)
-        await ctx.send("Slowmode disabled." if seconds == 0 else f"🐌 Slowmode set to {seconds}s.")
+        await style.ok(ctx, "Slowmode disabled." if seconds == 0 else f"Slowmode set to {seconds}s.")
 
     # ---------- nuke / scheduled nuke ----------
 
@@ -639,7 +639,7 @@ class Moderation(commands.Cog):
         interval_minutes = max(1, int(delta.total_seconds() // 60))
         next_run = int(time.time() + delta.total_seconds())
         await db.add_nuke_schedule(ctx.guild.id, channel.id, interval_minutes, message, next_run)
-        await ctx.send(f"💣 {channel.mention} will nuke every `{interval}`. Next nuke: {discord.utils.format_dt(discord.utils.utcnow().fromtimestamp(next_run), 'R')}")
+        await style.send(ctx, f"{channel.mention} will nuke every `{interval}`. Next nuke: {discord.utils.format_dt(discord.utils.utcnow().fromtimestamp(next_run), 'R')}", style.COLOR_DANGER)
 
     @nuke.command(name="view", description="View the scheduled nuke for a channel.")
     @commands.has_permissions(administrator=True)
@@ -709,7 +709,7 @@ class Moderation(commands.Cog):
                 count += 1
             except discord.HTTPException:
                 pass
-        await ctx.send(f"🔧 Server fixed — threads, activities, application commands, and external apps disabled across {count} channel(s).")
+        await style.ok(ctx, f"Server fixed — threads, activities, application commands, and external apps disabled across {count} channel(s).")
 
 
 async def setup(bot: commands.Bot):

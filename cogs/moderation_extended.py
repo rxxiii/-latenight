@@ -7,6 +7,7 @@ from discord.ext import commands, tasks
 
 from database import db
 from cogs.moderation import hierarchy_ok, _require_reason
+from cogs import style
 
 
 def parse_duration(duration: str) -> datetime.timedelta:
@@ -99,7 +100,7 @@ class ModerationExtended(commands.Cog):
                     pass
 
         await db.set_guild_config(guild.id, jail_role_id=jail_role.id, jail_channel_id=jail_channel.id)
-        await ctx.send(f"✅ Setup complete. Mute role: {mute_role.mention}. Jail role: {jail_role.mention} in {jail_channel.mention}.")
+        await style.ok(ctx, f"Setup complete. Mute role: {mute_role.mention}. Jail role: {jail_role.mention} in {jail_channel.mention}.")
 
     @commands.hybrid_command(name="setupmute", description="(Re)create just the mute role and apply it across all channels.")
     @commands.has_permissions(administrator=True)
@@ -113,7 +114,7 @@ class ModerationExtended(commands.Cog):
             except discord.HTTPException:
                 pass
         await db.set_guild_config(guild.id, mute_role_id=mute_role.id)
-        await ctx.send(f"✅ Mute role created: {mute_role.mention}")
+        await style.ok(ctx, f"Mute role created: {mute_role.mention}")
 
     # ---------- staff binding ----------
 
@@ -129,7 +130,7 @@ class ModerationExtended(commands.Cog):
         if role is None:
             return await ctx.invoke(self.bind_staff_list)
         await db.add_staff_role(ctx.guild.id, role.id)
-        await ctx.send(f"{role.mention} is now bound as a staff role.")
+        await style.ok(ctx, f"{role.mention} is now bound as a staff role.")
 
     @bind_staff.command(name="list")
     async def bind_staff_list(self, ctx: commands.Context):
@@ -143,7 +144,7 @@ class ModerationExtended(commands.Cog):
     @app_commands.describe(role="Role to unbind from staff")
     async def bind_staff_remove(self, ctx: commands.Context, role: discord.Role):
         await db.remove_staff_role(ctx.guild.id, role.id)
-        await ctx.send(f"{role.mention} removed from staff roles.")
+        await style.ok(ctx, f"{role.mention} removed from staff roles.")
 
     # ---------- invoke ----------
 
@@ -166,7 +167,7 @@ class ModerationExtended(commands.Cog):
             await ctx.guild.ban(member, reason=reason, delete_message_seconds=0)
         except discord.HTTPException:
             return await ctx.send("Removed roles, but I couldn't ban them (check my permissions/role position).")
-        await ctx.send(f"⚡ Invoked on **{member}** — roles stripped and banned. Reason: {reason}")
+        await style.ok(ctx, f"Invoked on **{member}** — roles stripped and banned. Reason: {reason}")
 
     # ---------- tempban / softban / hardban ----------
 
@@ -185,7 +186,7 @@ class ModerationExtended(commands.Cog):
         unban_time = int(time.time() + delta.total_seconds())
         await ctx.guild.ban(member, reason=f"{ctx.author}: {reason} (tempban {duration})")
         await db.add_temp_ban(ctx.guild.id, member.id, unban_time)
-        await ctx.send(f"🔨 Tempbanned **{member}** for `{duration}` — {reason}")
+        await style.send(ctx, f"Tempbanned **{member}** for `{duration}` — {reason}", style.COLOR_DANGER)
 
     @commands.hybrid_command(name="softban", description="Ban then immediately unban a member (clears their recent messages).")
     @commands.has_permissions(ban_members=True)
@@ -197,7 +198,7 @@ class ModerationExtended(commands.Cog):
             return await ctx.send(error)
         await ctx.guild.ban(member, reason=f"{ctx.author}: softban: {reason}", delete_message_seconds=604800)
         await ctx.guild.unban(member, reason="Softban auto-unban")
-        await ctx.send(f"🔨 Softbanned **{member}** (messages purged, they can rejoin) — {reason}")
+        await style.send(ctx, f"Softbanned **{member}** (messages purged, they can rejoin) — {reason}", style.COLOR_DANGER)
 
     @staticmethod
     def _parse_user_id(raw: str) -> int | None:
@@ -211,13 +212,13 @@ class ModerationExtended(commands.Cog):
             return await ctx.send("That doesn't look like a valid user ID. Give me the numeric ID (or a mention).")
 
         if user_id == ctx.author.id:
-            return await ctx.send("❌ You can't hardban yourself.")
+            return await style.err(ctx, "You can't hardban yourself.")
         if self.bot.user and user_id == self.bot.user.id:
-            return await ctx.send("❌ I can't hardban myself.")
+            return await style.err(ctx, "I can't hardban myself.")
         if user_id == ctx.guild.owner_id:
-            return await ctx.send("❌ I can't hardban the server owner.")
+            return await style.err(ctx, "I can't hardban the server owner.")
         if await self.bot.is_owner(discord.Object(id=user_id)):
-            return await ctx.send("❌ I can't hardban a bot owner.")
+            return await style.err(ctx, "I can't hardban a bot owner.")
 
         try:
             delete_seconds = int(parse_duration(delete_history).total_seconds()) if delete_history else 0
@@ -246,11 +247,11 @@ class ModerationExtended(commands.Cog):
                 delete_message_seconds=delete_seconds,
             )
         except discord.NotFound:
-            return await ctx.send(f"❌ No Discord user exists with ID `{user_id}`.")
+            return await style.err(ctx, f"No Discord user exists with ID `{user_id}`.")
         except discord.Forbidden:
-            return await ctx.send("❌ I don't have permission to ban that user (check my **Ban Members** permission and role position).")
+            return await style.err(ctx, "I don't have permission to ban that user (check my **Ban Members** permission and role position).")
         except discord.HTTPException as e:
-            return await ctx.send(f"❌ Discord refused the ban: {e}")
+            return await style.err(ctx, f"Discord refused the ban: {e}")
 
         await db.add_hardban(ctx.guild.id, user_id, reason)
         await db.log_mod_action(ctx.guild.id, ctx.author.id, "hardban", int(time.time()))
@@ -290,9 +291,9 @@ class ModerationExtended(commands.Cog):
         await db.remove_hardban(ctx.guild.id, uid)
         try:
             await ctx.guild.unban(discord.Object(id=uid), reason=f"{ctx.author}: hardban removed")
-            await ctx.send(f"✅ Hardban lifted and `{uid}` unbanned.")
+            await style.ok(ctx, f"Hardban lifted and `{uid}` unbanned.")
         except discord.NotFound:
-            await ctx.send(f"✅ Hardban lifted for `{uid}` (they weren't banned on Discord anymore).")
+            await style.ok(ctx, f"Hardban lifted for `{uid}` (they weren't banned on Discord anymore).")
         except discord.HTTPException:
             await ctx.send(f"Hardban lifted for `{uid}`, but I couldn't unban them — use `,unban {uid}`.")
 
@@ -373,9 +374,9 @@ class ModerationExtended(commands.Cog):
 
         await db.log_mod_action(ctx.guild.id, ctx.author.id, "jail", int(time.time()))
         if duration:
-            await ctx.send(f"⛓️ Jailed **{member}** for `{duration}` — {reason}")
+            await style.send(ctx, f"Jailed **{member}** for `{duration}` — {reason}", style.COLOR_DANGER)
         else:
-            await ctx.send(f"⛓️ Jailed **{member}** — {reason}")
+            await style.send(ctx, f"Jailed **{member}** — {reason}", style.COLOR_DANGER)
 
         jail_message = row["jail_message"]
         jail_channel = ctx.guild.get_channel(row["jail_channel_id"])
@@ -413,7 +414,7 @@ class ModerationExtended(commands.Cog):
             pass
 
         await db.remove_jailed(ctx.guild.id, member.id)
-        await ctx.send(f"🔓 Unjailed **{member}**, roles restored.")
+        await style.ok(ctx, f"Unjailed **{member}**, roles restored.")
 
     # ---------- image / reaction mute ----------
 
@@ -444,7 +445,7 @@ class ModerationExtended(commands.Cog):
         )
         await member.add_roles(role, reason=f"{ctx.author}: {reason}")
         await db.log_mod_action(ctx.guild.id, ctx.author.id, "imute", int(time.time()))
-        await ctx.send(f"🖼️ {member.mention} can no longer post images or embeds — {reason}")
+        await style.send(ctx, f"{member.mention} can no longer post images or embeds — {reason}", style.COLOR_DANGER)
 
     @commands.hybrid_command(name="iunmute", description="Restore a member's ability to post images/embeds.")
     @commands.has_permissions(manage_roles=True)
@@ -455,7 +456,7 @@ class ModerationExtended(commands.Cog):
         role = ctx.guild.get_role(row["image_mute_role_id"]) if row["image_mute_role_id"] else None
         if role and role in member.roles:
             await member.remove_roles(role, reason=f"Un-image-muted by {ctx.author}")
-        await ctx.send(f"🖼️ {member.mention} can post images/embeds again.")
+        await style.ok(ctx, f"{member.mention} can post images/embeds again.")
 
     @commands.hybrid_command(name="rmute", description="Remove a member's ability to add reactions, server-wide.")
     @commands.has_permissions(manage_roles=True)
@@ -471,7 +472,7 @@ class ModerationExtended(commands.Cog):
         )
         await member.add_roles(role, reason=f"{ctx.author}: {reason}")
         await db.log_mod_action(ctx.guild.id, ctx.author.id, "rmute", int(time.time()))
-        await ctx.send(f"🚫 {member.mention} can no longer add reactions — {reason}")
+        await style.send(ctx, f"{member.mention} can no longer add reactions — {reason}", style.COLOR_DANGER)
 
     @commands.hybrid_command(name="runmute", description="Restore a member's ability to add reactions.")
     @commands.has_permissions(manage_roles=True)
@@ -482,7 +483,7 @@ class ModerationExtended(commands.Cog):
         role = ctx.guild.get_role(row["reaction_mute_role_id"]) if row["reaction_mute_role_id"] else None
         if role and role in member.roles:
             await member.remove_roles(role, reason=f"Un-reaction-muted by {ctx.author}")
-        await ctx.send(f"🚫 {member.mention} can add reactions again.")
+        await style.ok(ctx, f"{member.mention} can add reactions again.")
 
     # ---------- stripstaff ----------
 
@@ -498,7 +499,7 @@ class ModerationExtended(commands.Cog):
         if not roles_to_remove:
             return await ctx.send(f"**{member}** doesn't have any bound staff roles.")
         await member.remove_roles(*roles_to_remove, reason=f"Staff stripped by {ctx.author}")
-        await ctx.send(f"Stripped {len(roles_to_remove)} staff role(s) from {member.mention}.")
+        await style.ok(ctx, f"Stripped {len(roles_to_remove)} staff role(s) from {member.mention}.")
 
     # ---------- modstats ----------
 
