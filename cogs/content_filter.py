@@ -4,6 +4,8 @@ import datetime
 import json
 import logging
 import os
+import tempfile
+from typing import Optional
 
 import aiohttp
 import discord
@@ -57,6 +59,10 @@ class ContentFilter(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.session: aiohttp.ClientSession | None = None
+        # (message_id, url) pairs already scanned, so repeated edits to the
+        # same message (embed resolving, then further edits) don't re-burn a
+        # Gemini call on media already cleared or already flagged.
+        self._scanned: dict = {}
 
     async def cog_load(self):
         self.session = aiohttp.ClientSession()
@@ -184,6 +190,37 @@ class ContentFilter(commands.Cog):
         except Exception:
             pass
 
+    async def _gif_to_mp4(self, data: bytes) -> Optional[bytes]:
+        """Gemini's API does not accept image/gif as an input MIME type at all
+        (supported images are png/jpeg/webp/heic/heif; gif isn't a supported
+        video type either) — a gif was just being silently rejected by Gemini
+        (non-200 response) and treated as "not flagged". Re-encode it to a
+        real mp4 with ffmpeg so it can go through the normal video path
+        instead, including the full-timeline / bait-and-switch check."""
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = os.path.join(tmp, "in.gif")
+            out_path = os.path.join(tmp, "out.mp4")
+            with open(in_path, "wb") as f:
+                f.write(data)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-y", "-i", in_path,
+                    "-movflags", "+faststart",
+                    "-pix_fmt", "yuv420p",
+                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    out_path,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=30)
+            except (OSError, asyncio.TimeoutError):
+                _log.warning("content filter: gif->mp4 conversion failed", exc_info=True)
+                return None
+            if proc.returncode != 0 or not os.path.exists(out_path):
+                return None
+            with open(out_path, "rb") as f:
+                return f.read()
+
     async def _classify(self, url: str, mime_type: str):
         try:
             async with self.session.get(url) as resp:
@@ -192,6 +229,13 @@ class ContentFilter(commands.Cog):
                 data = await resp.read()
         except Exception:
             return None
+
+        if mime_type == "image/gif":
+            converted = await self._gif_to_mp4(data)
+            if not converted:
+                return None  # couldn't convert — skipped, not flagged
+            data = converted
+            mime_type = "video/mp4"
 
         if len(data) > MAX_FILE_BYTES:
             return None  # too large to scan at all — skipped, not flagged
@@ -243,21 +287,68 @@ class ContentFilter(commands.Cog):
         except (KeyError, IndexError, json.JSONDecodeError):
             return None
 
+    def _scan_targets(self, message: discord.Message):
+        """Everything in this message worth running through the classifier:
+        real attachments, PLUS gif/image link embeds (pasted Tenor/Giphy
+        links and Discord's own GIF picker post as an embed, not an
+        attachment, so attachments alone were missing most gifs people
+        actually send)."""
+        for attachment in message.attachments:
+            content_type = attachment.content_type or ""
+            if not content_type:
+                name = (attachment.filename or "").lower()
+                if name.endswith(".gif"):
+                    content_type = "image/gif"
+                elif name.endswith((".png", ".jpg", ".jpeg", ".webp")):
+                    content_type = "image/" + ("jpeg" if name.endswith((".jpg", ".jpeg")) else name.rsplit(".", 1)[-1])
+                elif name.endswith((".mp4", ".mov", ".webm")):
+                    content_type = "video/" + name.rsplit(".", 1)[-1]
+            if content_type.startswith("image/") or content_type.startswith("video/"):
+                yield attachment.url, content_type
+
+        for embed in message.embeds:
+            if embed.video and embed.video.url:
+                # Tenor "gifv" embeds and most other video-ish link previews —
+                # Discord/Tenor already serve these as an actual mp4.
+                yield embed.video.url, "video/mp4"
+            elif embed.image and embed.image.url:
+                url = embed.image.url
+                mime = "image/gif" if url.lower().split("?")[0].endswith(".gif") else "image/png"
+                yield url, mime
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author.bot or message.guild is None or not message.attachments or not GEMINI_API_KEY:
+        await self._scan_message(message)
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        # Discord resolves a pasted link's embed (e.g. a Tenor/Giphy gif URL)
+        # asynchronously, arriving as a message-edit shortly after the
+        # original send — not on the initial on_message at all. Without this,
+        # a pasted gif link's embed was never scanned.
+        if not before.embeds and after.embeds:
+            await self._scan_message(after)
+
+    async def _scan_message(self, message: discord.Message):
+        if message.author.bot or message.guild is None or not GEMINI_API_KEY:
+            return
+        if not message.attachments and not message.embeds:
             return
 
         row = await db.get_guild_config(message.guild.id)
         if not row["content_filter_enabled"]:
             return
 
-        for attachment in message.attachments:
-            content_type = attachment.content_type or ""
-            if not (content_type.startswith("image/") or content_type.startswith("video/")):
+        for target_url, mime_type in self._scan_targets(message):
+            key = (message.id, target_url)
+            if key in self._scanned:
                 continue
+            self._scanned[key] = True
+            if len(self._scanned) > 2000:
+                for old_key in list(self._scanned)[:500]:
+                    del self._scanned[old_key]
 
-            result = await self._classify(attachment.url, content_type)
+            result = await self._classify(target_url, mime_type)
             if result and result.get("flagged"):
                 await self._take_action(message, row, result)
                 break
