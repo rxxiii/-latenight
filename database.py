@@ -633,6 +633,27 @@ CREATE TABLE IF NOT EXISTS global_filter_words (
     word TEXT UNIQUE
 );
 
+-- Server/message/voice statistics (,userstats, ,serverstats). One row per
+-- user+channel+day so lookback windows (1d/7d/30d) are just a SUM over
+-- days >= some cutoff, with no separate rollup job needed.
+CREATE TABLE IF NOT EXISTS stat_messages (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, user_id, channel_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS stat_voice (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    seconds INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, user_id, channel_id, day)
+);
+
 -- Family system (,marry, ,adopt, ,family, ,runaway, ,divorce). Global,
 -- not per-guild — a marriage/adoption isn't tied to one server.
 CREATE TABLE IF NOT EXISTS marriages (
@@ -2734,6 +2755,144 @@ class Database:
             (parent_id, child_id),
         )
         await self.conn.commit()
+
+    # ---------- message/voice statistics ----------
+
+    async def bump_message_stat(self, guild_id: int, user_id: int, channel_id: int, day: str):
+        await self.conn.execute(
+            "INSERT INTO stat_messages (guild_id, user_id, channel_id, day, count) "
+            "VALUES (?, ?, ?, ?, 1) "
+            "ON CONFLICT(guild_id, user_id, channel_id, day) DO UPDATE SET count = count + 1",
+            (guild_id, user_id, channel_id, day),
+        )
+        await self.conn.commit()
+
+    async def add_voice_seconds(self, guild_id: int, user_id: int, channel_id: int, day: str, seconds: int):
+        if seconds <= 0:
+            return
+        await self.conn.execute(
+            "INSERT INTO stat_voice (guild_id, user_id, channel_id, day, seconds) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id, channel_id, day) DO UPDATE SET seconds = seconds + excluded.seconds",
+            (guild_id, user_id, channel_id, day, seconds),
+        )
+        await self.conn.commit()
+
+    async def user_message_total(self, guild_id: int, user_id: int, since_day: str) -> int:
+        cur = await self.conn.execute(
+            "SELECT COALESCE(SUM(count), 0) AS c FROM stat_messages "
+            "WHERE guild_id = ? AND user_id = ? AND day >= ?",
+            (guild_id, user_id, since_day),
+        )
+        row = await cur.fetchone()
+        return row["c"]
+
+    async def user_voice_total(self, guild_id: int, user_id: int, since_day: str) -> int:
+        cur = await self.conn.execute(
+            "SELECT COALESCE(SUM(seconds), 0) AS s FROM stat_voice "
+            "WHERE guild_id = ? AND user_id = ? AND day >= ?",
+            (guild_id, user_id, since_day),
+        )
+        row = await cur.fetchone()
+        return row["s"]
+
+    async def server_message_total(self, guild_id: int, since_day: str) -> int:
+        cur = await self.conn.execute(
+            "SELECT COALESCE(SUM(count), 0) AS c FROM stat_messages WHERE guild_id = ? AND day >= ?",
+            (guild_id, since_day),
+        )
+        row = await cur.fetchone()
+        return row["c"]
+
+    async def server_voice_total(self, guild_id: int, since_day: str) -> int:
+        cur = await self.conn.execute(
+            "SELECT COALESCE(SUM(seconds), 0) AS s FROM stat_voice WHERE guild_id = ? AND day >= ?",
+            (guild_id, since_day),
+        )
+        row = await cur.fetchone()
+        return row["s"]
+
+    async def rank_message_user(self, guild_id: int, user_id: int, since_day: str):
+        """Returns (rank, total) for this user's message count among everyone
+        in the guild over the window, or (None, 0) if they have none."""
+        cur = await self.conn.execute(
+            "SELECT user_id, SUM(count) AS c FROM stat_messages "
+            "WHERE guild_id = ? AND day >= ? GROUP BY user_id ORDER BY c DESC",
+            (guild_id, since_day),
+        )
+        for i, row in enumerate(await cur.fetchall(), start=1):
+            if row["user_id"] == user_id:
+                return i, row["c"]
+        return None, 0
+
+    async def rank_voice_user(self, guild_id: int, user_id: int, since_day: str):
+        cur = await self.conn.execute(
+            "SELECT user_id, SUM(seconds) AS s FROM stat_voice "
+            "WHERE guild_id = ? AND day >= ? GROUP BY user_id ORDER BY s DESC",
+            (guild_id, since_day),
+        )
+        for i, row in enumerate(await cur.fetchall(), start=1):
+            if row["user_id"] == user_id:
+                return i, row["s"]
+        return None, 0
+
+    async def top_message_members(self, guild_id: int, since_day: str, limit: int = 3) -> list:
+        cur = await self.conn.execute(
+            "SELECT user_id, SUM(count) AS total FROM stat_messages "
+            "WHERE guild_id = ? AND day >= ? GROUP BY user_id ORDER BY total DESC LIMIT ?",
+            (guild_id, since_day, limit),
+        )
+        return await cur.fetchall()
+
+    async def top_voice_members(self, guild_id: int, since_day: str, limit: int = 3) -> list:
+        cur = await self.conn.execute(
+            "SELECT user_id, SUM(seconds) AS total FROM stat_voice "
+            "WHERE guild_id = ? AND day >= ? GROUP BY user_id ORDER BY total DESC LIMIT ?",
+            (guild_id, since_day, limit),
+        )
+        return await cur.fetchall()
+
+    async def top_message_channels(self, guild_id: int, since_day: str, limit: int = 3) -> list:
+        cur = await self.conn.execute(
+            "SELECT channel_id, SUM(count) AS total FROM stat_messages "
+            "WHERE guild_id = ? AND day >= ? GROUP BY channel_id ORDER BY total DESC LIMIT ?",
+            (guild_id, since_day, limit),
+        )
+        return await cur.fetchall()
+
+    async def top_voice_channels(self, guild_id: int, since_day: str, limit: int = 3) -> list:
+        cur = await self.conn.execute(
+            "SELECT channel_id, SUM(seconds) AS total FROM stat_voice "
+            "WHERE guild_id = ? AND day >= ? GROUP BY channel_id ORDER BY total DESC LIMIT ?",
+            (guild_id, since_day, limit),
+        )
+        return await cur.fetchall()
+
+    async def user_top_channel(self, guild_id: int, user_id: int, since_day: str, voice: bool = False):
+        table, col = ("stat_voice", "seconds") if voice else ("stat_messages", "count")
+        cur = await self.conn.execute(
+            f"SELECT channel_id, SUM({col}) AS total FROM {table} "
+            f"WHERE guild_id = ? AND user_id = ? AND day >= ? "
+            f"GROUP BY channel_id ORDER BY total DESC LIMIT 1",
+            (guild_id, user_id, since_day),
+        )
+        return await cur.fetchone()
+
+    async def user_daily_series(self, guild_id: int, user_id: int, since_day: str):
+        """Returns ({day: message_count}, {day: voice_seconds}) for charting."""
+        cur = await self.conn.execute(
+            "SELECT day, SUM(count) AS c FROM stat_messages "
+            "WHERE guild_id = ? AND user_id = ? AND day >= ? GROUP BY day",
+            (guild_id, user_id, since_day),
+        )
+        msgs = {row["day"]: row["c"] for row in await cur.fetchall()}
+        cur = await self.conn.execute(
+            "SELECT day, SUM(seconds) AS s FROM stat_voice "
+            "WHERE guild_id = ? AND user_id = ? AND day >= ? GROUP BY day",
+            (guild_id, user_id, since_day),
+        )
+        voice = {row["day"]: row["s"] for row in await cur.fetchall()}
+        return msgs, voice
 
     # ============================================================
     # LOGGING
