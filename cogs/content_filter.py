@@ -19,9 +19,35 @@ _log = logging.getLogger("bleedclone")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
-GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+# Tried in order; this cog used to hardcode a single model with no fallback at
+# all, so one quota/outage on that one model silently disabled scanning
+# entirely (confirmed live — flagged content passed through untouched while
+# cogs/filter.py's separate scanner, which does have a fallback list, kept
+# working). gemini-2.5-flash-lite is excluded: confirmed retired (live 404s).
+GEMINI_FALLBACK_MODELS = ("gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash")
 GEMINI_UPLOAD_URL = f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={GEMINI_API_KEY}"
 GEMINI_FILES_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+# Second opinion for when every Gemini model is down (e.g. out of quota) —
+# OpenAI's moderation endpoint is free and has its own separate quota pool.
+# Images only (no video support there) and one image per request.
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
+OPENAI_CATEGORY_MAP = {
+    "sexual": "nudity",
+    "sexual/minors": "other_violation",
+    "violence/graphic": "gore",
+    "violence": "gore",
+    "self-harm": "other_violation",
+    "self-harm/intent": "other_violation",
+    "self-harm/instructions": "other_violation",
+    "hate": "other_violation",
+    "hate/threatening": "other_violation",
+    "harassment": "other_violation",
+    "harassment/threatening": "other_violation",
+    "illicit": "other_violation",
+    "illicit/violent": "gore",
+}
 
 # Gemini's inline (base64-in-request) upload limit is ~20MB — anything under
 # this goes straight in the request. Anything bigger (a lot of "gore video"
@@ -266,26 +292,123 @@ class ContentFilter(commands.Cog):
             }],
             "generationConfig": {"response_mime_type": "application/json"},
         }
+        result = None
+        attempted = []
         try:
-            async with self.session.post(
-                f"{GEMINI_URL}?key={GEMINI_API_KEY}",
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                result = await resp.json()
+            for model in GEMINI_FALLBACK_MODELS:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+                status = None
+                for attempt in range(2):
+                    async with self.session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                        status = resp.status
+                        if status in (429, 503) and attempt == 0:
+                            await asyncio.sleep(1.5)
+                            continue
+                        if status in (404, 429, 503):
+                            break
+                        if status != 200:
+                            attempted.append(f"{model}={status}")
+                            break
+                        result = await resp.json()
+                        break
+                if result is not None:
+                    break
+                if status in (404, 429, 503):
+                    attempted.append(f"{model}={status}")
         except Exception:
-            return None
+            _log.exception("Content filter: Gemini scan crashed")
         finally:
             if file_name:
                 await self._delete_gemini_file(file_name)
 
-        try:
-            text = result["candidates"][0]["content"]["parts"][0]["text"]
-            return json.loads(text)
-        except (KeyError, IndexError, json.JSONDecodeError):
+        if result is not None:
+            try:
+                text = result["candidates"][0]["content"]["parts"][0]["text"]
+                return json.loads(text)
+            except (KeyError, IndexError, json.JSONDecodeError):
+                pass  # fall through to the OpenAI fallback below
+
+        _log.error(
+            "Content filter: Gemini scan could not complete — every model failed (%s). "
+            "Trying the OpenAI moderation fallback.",
+            ", ".join(attempted) or "no candidates",
+        )
+        fallback = await self._openai_fallback(data, mime_type)
+        if fallback is not None:
+            return fallback
+        _log.error("Content filter: OpenAI moderation fallback also failed/unavailable — this content was NOT classified and will pass through unscanned.")
+        return None
+
+    async def _openai_frames(self, data: bytes) -> list:
+        """A handful of evenly-spaced frames from a video, for the OpenAI
+        fallback (which has no video support, only images)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = os.path.join(tmp, "in.bin")
+            with open(in_path, "wb") as f:
+                f.write(data)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-v", "error", "-i", in_path, "-vf", "scale='min(448,iw)':-2,fps=1",
+                    "-frames:v", "6", "-q:v", "4", os.path.join(tmp, "f%02d.jpg"),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=30)
+            except (OSError, asyncio.TimeoutError):
+                return []
+            frames = []
+            for name in sorted(n for n in os.listdir(tmp) if n.startswith("f") and n.endswith(".jpg")):
+                with open(os.path.join(tmp, name), "rb") as f:
+                    frames.append(f.read())
+            return frames
+
+    async def _openai_fallback(self, data: bytes, mime_type: str) -> Optional[dict]:
+        """Used only once every Gemini model has failed. Returns the same
+        {'flagged', 'category', 'reason'} shape _classify's Gemini path
+        returns, or None if it couldn't help (no key, or the call failed
+        too) so the caller treats this exactly like a total scan failure."""
+        if not OPENAI_API_KEY:
             return None
+        if mime_type.startswith("image/"):
+            images = [data]
+        elif mime_type.startswith("video/"):
+            images = await self._openai_frames(data)
+        else:
+            images = []
+        if not images:
+            return None
+
+        best_cat, best_score = None, -1.0
+        for img in images[:6]:
+            url = f"data:image/jpeg;base64,{base64.b64encode(img).decode()}"
+            try:
+                async with self.session.post(
+                    OPENAI_MODERATION_URL,
+                    headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"},
+                    json={"model": "omni-moderation-latest", "input": [{"type": "image_url", "image_url": {"url": url}}]},
+                    timeout=aiohttp.ClientTimeout(total=20),
+                ) as resp:
+                    if resp.status != 200:
+                        body = (await resp.text())[:300].replace(OPENAI_API_KEY, "***")
+                        _log.warning("Content filter: OpenAI moderation fallback failed: HTTP %s %s", resp.status, body)
+                        continue
+                    result = await resp.json()
+            except Exception:
+                _log.warning("Content filter: OpenAI moderation fallback request error", exc_info=True)
+                continue
+            for r in result.get("results") or []:
+                if not r.get("flagged"):
+                    continue
+                scores = r.get("category_scores") or {}
+                for cat, is_flagged in (r.get("categories") or {}).items():
+                    if is_flagged and scores.get(cat, 0) > best_score:
+                        best_cat, best_score = cat, scores.get(cat, 0)
+
+        if best_cat is None:
+            _log.warning("Content filter: OpenAI moderation fallback succeeded: nothing flagged")
+            return {"flagged": False, "category": "none", "reason": ""}
+        mapped = OPENAI_CATEGORY_MAP.get(best_cat, "other_violation")
+        _log.warning("Content filter: OpenAI moderation fallback flagged content as %s (openai category: %s)", mapped, best_cat)
+        return {"flagged": True, "category": mapped, "reason": f"Flagged by OpenAI moderation fallback (category: {best_cat})"}
 
     def _scan_targets(self, message: discord.Message):
         """Everything in this message worth running through the classifier:
@@ -352,6 +475,32 @@ class ContentFilter(commands.Cog):
             if result and result.get("flagged"):
                 await self._take_action(message, row, result)
                 break
+            if result is None:
+                await self._log_scan_failure(message, row)
+
+    async def _log_scan_failure(self, message: discord.Message, row):
+        """Couldn't get a verdict at all (both Gemini and the OpenAI fallback
+        failed, or the media couldn't be downloaded/converted) — flag it so
+        staff know to take a look themselves instead of assuming it was
+        checked. No action is taken on the message itself."""
+        if not row["content_filter_log_channel_id"]:
+            return
+        channel = message.guild.get_channel(row["content_filter_log_channel_id"])
+        if not channel:
+            return
+        embed = discord.Embed(
+            title="⚠️ Content filter scan failed — needs manual review",
+            description=(
+                f"Couldn't finish scanning media from {message.author.mention} in "
+                f"{message.channel.mention} — it was **not** automatically checked.\n\n"
+                f"[Jump to message]({message.jump_url})"
+            ),
+            color=discord.Color.red(),
+        )
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
 
     async def _take_action(self, message: discord.Message, row, result: dict):
         try:
