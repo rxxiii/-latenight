@@ -633,6 +633,21 @@ CREATE TABLE IF NOT EXISTS global_filter_words (
     word TEXT UNIQUE
 );
 
+-- Family system (,marry, ,adopt, ,family, ,runaway, ,divorce). Global,
+-- not per-guild — a marriage/adoption isn't tied to one server.
+CREATE TABLE IF NOT EXISTS marriages (
+    user_a INTEGER NOT NULL,
+    user_b INTEGER NOT NULL,
+    married_at INTEGER NOT NULL,
+    PRIMARY KEY (user_a, user_b)
+);
+
+CREATE TABLE IF NOT EXISTS adoptions (
+    child_id INTEGER PRIMARY KEY,
+    parent_id INTEGER NOT NULL,
+    adopted_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS mod_actions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id INTEGER,
@@ -2655,6 +2670,68 @@ class Database:
             "DELETE FROM vanity_members "
             "WHERE guild_id = ? AND user_id = ?",
             (guild_id, user_id),
+        )
+        await self.conn.commit()
+
+    # ---------- family system ----------
+
+    async def get_spouse(self, user_id: int):
+        cur = await self.conn.execute(
+            "SELECT user_a, user_b FROM marriages WHERE user_a = ? OR user_b = ?",
+            (user_id, user_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return row["user_b"] if row["user_a"] == user_id else row["user_a"]
+
+    async def create_marriage(self, user_a: int, user_b: int):
+        a, b = sorted((user_a, user_b))
+        await self.conn.execute(
+            "INSERT INTO marriages (user_a, user_b, married_at) VALUES (?, ?, ?)",
+            (a, b, int(time.time())),
+        )
+        await self.conn.commit()
+
+    async def remove_marriage(self, user_id: int):
+        await self.conn.execute(
+            "DELETE FROM marriages WHERE user_a = ? OR user_b = ?",
+            (user_id, user_id),
+        )
+        await self.conn.commit()
+
+    async def get_parent(self, child_id: int):
+        cur = await self.conn.execute(
+            "SELECT parent_id FROM adoptions WHERE child_id = ?", (child_id,)
+        )
+        row = await cur.fetchone()
+        return row["parent_id"] if row else None
+
+    async def get_children(self, parent_id: int) -> list:
+        cur = await self.conn.execute(
+            "SELECT child_id FROM adoptions WHERE parent_id = ?", (parent_id,)
+        )
+        return [row["child_id"] for row in await cur.fetchall()]
+
+    async def count_children(self, parent_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS c FROM adoptions WHERE parent_id = ?", (parent_id,)
+        )
+        row = await cur.fetchone()
+        return row["c"] if row else 0
+
+    async def create_adoption(self, parent_id: int, child_id: int):
+        await self.conn.execute(
+            "INSERT OR REPLACE INTO adoptions (child_id, parent_id, adopted_at) "
+            "VALUES (?, ?, ?)",
+            (child_id, parent_id, int(time.time())),
+        )
+        await self.conn.commit()
+
+    async def remove_adoption(self, parent_id: int, child_id: int):
+        await self.conn.execute(
+            "DELETE FROM adoptions WHERE parent_id = ? AND child_id = ?",
+            (parent_id, child_id),
         )
         await self.conn.commit()
 

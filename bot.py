@@ -304,6 +304,7 @@ class BleedClone(commands.Bot):
             "cogs.extras",
             "cogs.settings",
             "cogs.help",
+            "cogs.family",
         )
 
         self.failed_extensions.clear()
