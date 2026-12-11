@@ -311,7 +311,13 @@ class ContentFilter(commands.Cog):
                 for attempt in range(2):
                     async with self.session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=60)) as resp:
                         status = resp.status
-                        if status in (429, 503) and attempt == 0:
+                        # Only retry on 503 (transient server overload) — a 429 here
+                        # has consistently meant genuine quota exhaustion (confirmed
+                        # live: the same "exceeded your current quota" error on every
+                        # model, every single call), which a 1.5s sleep will never
+                        # clear. Retrying it just added dead time to every scan
+                        # before reaching the OpenAI fallback.
+                        if status == 503 and attempt == 0:
                             await asyncio.sleep(1.5)
                             continue
                         if status in (404, 429, 503):

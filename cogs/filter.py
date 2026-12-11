@@ -1402,16 +1402,18 @@ class Filter(commands.Cog):
                         f"{urllib.parse.quote(model, safe='')}:generateContent"
                         f"?key={urllib.parse.quote(GEMINI_API_KEY, safe='')}"
                     )
-                    # 429/503 are often just a brief burst (several frame-chunks of the
-                    # same GIF hitting the API at once) rather than a hard quota wall —
-                    # one short retry on the SAME model before giving up on it clears
-                    # most of those without wasting a whole extra model slot.
+                    # Only retry 503 (transient server overload) on the same model —
+                    # 429 here has consistently meant genuine quota exhaustion
+                    # (confirmed live: the same "exceeded your current quota" error
+                    # on every model, every single call, for hours), which a 1.5s
+                    # sleep never clears. Retrying 429 just added dead time to every
+                    # single scan before it could even reach the OpenAI fallback.
                     status = None
                     err_body = ""
                     for attempt in range(2):
                         async with session.post(url, json=payload) as response:
                             status = response.status
-                            if status in (429, 503) and attempt == 0:
+                            if status == 503 and attempt == 0:
                                 err_body = (await response.text())[:300].replace(GEMINI_API_KEY, "***")
                                 await asyncio.sleep(1.5)
                                 continue
