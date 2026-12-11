@@ -1439,6 +1439,7 @@ class Filter(commands.Cog):
 
         if scan_failed and nsfw:
             await self._log_scan_failure(message, "image")
+            return "nsfw", "SCAN_FAILED"
         return None
 
     GIF_HOSTS = ("tenor.com", "giphy.com", "imgur.com", "gfycat.com", "klipy.com", "media.discordapp.net", "cdn.discordapp.com")
@@ -1590,6 +1591,10 @@ class Filter(commands.Cog):
                         return "word", hit
         if scan_failed and nsfw:
             await self._log_scan_failure(message, "GIF/video")
+            # Couldn't get a verdict at all (scanner down/rate-limited) — for GIFs/video
+            # specifically (the highest-risk, hardest-to-manually-catch vector) err on
+            # the side of removing it rather than silently letting it through unchecked.
+            return "nsfw", "SCAN_FAILED"
         return None
 
     async def _check_message(self, message: discord.Message) -> bool:
@@ -1637,7 +1642,13 @@ class Filter(commands.Cog):
                     await self._apply_action(message, "a blocked word in a GIF", a, m)
                     return True
                 if gif and gif[0] == "nsfw":
-                    await self._apply_action(message, "explicit content in a GIF", self._cfg(config, "nsfw_action", "delete"), minutes)
+                    if gif[1] == "SCAN_FAILED":
+                        # Couldn't verify it was safe — remove it, but don't escalate to
+                        # whatever punishment is configured (timeout/ban/etc): the user
+                        # didn't necessarily do anything wrong, the scanner just failed.
+                        await self._apply_action(message, "unscanned GIF/video removed as a precaution (scan service unavailable)", "delete", minutes)
+                    else:
+                        await self._apply_action(message, "explicit content in a GIF", self._cfg(config, "nsfw_action", "delete"), minutes)
                     return True
 
         # Then inspect image attachments. This catches blocked words rendered
@@ -1649,7 +1660,10 @@ class Filter(commands.Cog):
             await self._apply_action(message, "a blocked word in an image", a, m)
             return True
         if image_match and image_match[0] == "nsfw":
-            await self._apply_action(message, "explicit content in an image", self._cfg(config, "nsfw_action", "delete"), minutes)
+            if image_match[1] == "SCAN_FAILED":
+                await self._apply_action(message, "unscanned image removed as a precaution (scan service unavailable)", "delete", minutes)
+            else:
+                await self._apply_action(message, "explicit content in an image", self._cfg(config, "nsfw_action", "delete"), minutes)
             return True
 
         if config["invites"] and message.content:
