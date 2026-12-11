@@ -324,9 +324,9 @@ class ModerationPlus(commands.Cog):
     async def steal(self, ctx: commands.Context, *, name: str = None):
         """Reply to a message with up to 50 custom emojis (in its text,
         and/or as reactions on it) to add all of them to this server in one
-        go. By default each is named after the server's vanity invite
-        (discord.gg/ima -> `ima`, `ima2`, `ima3`, ...) — pass your own name
-        to use that as the base instead."""
+        go. By default each is named after the server's vanity (set with
+        `,vanity set`, e.g. `/ima` -> `ima`, `ima2`, `ima3`, ...) — pass
+        your own name to use that as the base instead."""
         ref = ctx.message.reference
         if not ref:
             return await style.err(ctx, "Reply to a message that has the emoji(s) you want to steal.")
@@ -364,20 +364,29 @@ class ModerationPlus(commands.Cog):
         if name:
             base = name
         else:
-            vanity = ctx.guild.vanity_url_code
+            # Prefer the server's own vanity phrase (`,vanity set`) — most
+            # servers don't have the boost level for Discord's official
+            # vanity invite feature, so that's rarely set. Fall back to the
+            # real Discord vanity invite only if no phrase was configured.
+            row = await db.get_guild_config(ctx.guild.id)
+            vanity = row["vanity_phrase"] if row else None
             if not vanity:
-                try:
-                    invite = await ctx.guild.vanity_invite()
-                    vanity = invite.code if invite else None
-                except (discord.Forbidden, discord.HTTPException):
-                    vanity = None
+                vanity = ctx.guild.vanity_url_code
+                if not vanity:
+                    try:
+                        invite = await ctx.guild.vanity_invite()
+                        vanity = invite.code if invite else None
+                    except (discord.Forbidden, discord.HTTPException):
+                        vanity = None
             if not vanity:
                 return await style.err(
                     ctx,
-                    "This server doesn't have a vanity URL set, so there's nothing to name it after — "
-                    "run `,steal <name>` to give it a name yourself.",
+                    "This server doesn't have a vanity set — use `,vanity set <phrase>` to set one, "
+                    "or run `,steal <name>` to give it a name yourself.",
                 )
-            base = vanity
+            # Strip any "discord.gg/", ".gg/", or leading "/" so "/ima",
+            # ".gg/ima", and "discord.gg/ima" all become just "ima".
+            base = re.sub(r"^(?:https?://)?(?:discord\.gg|\.gg)?/*", "", vanity.strip(), flags=re.I)
 
         base = re.sub(r"[^A-Za-z0-9_]", "_", base).strip("_") or "emoji"
 
