@@ -291,6 +291,28 @@ GEMINI_FALLBACK_MODELS = ("gemini-flash-latest", "gemini-3.5-flash-lite", "gemin
 MAX_IMAGE_BYTES = 19 * 1024 * 1024
 IMAGE_OCR_TIMEOUT = 12
 
+# Fallback classifier used only when every Gemini model has failed (e.g. out of
+# quota) — OpenAI's moderation endpoint is free and has its own separate quota,
+# so it's a good second opinion when Gemini is down. It only classifies (no
+# OCR), so TEXT is always empty from this path.
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
+OPENAI_CATEGORY_MAP = {
+    "sexual": "SEXUAL",
+    "sexual/minors": "OTHER_BLOCKED",
+    "violence/graphic": "GORE",
+    "violence": "GRAPHIC_VIOLENCE",
+    "self-harm": "OTHER_BLOCKED",
+    "self-harm/intent": "OTHER_BLOCKED",
+    "self-harm/instructions": "OTHER_BLOCKED",
+    "hate": "OTHER_BLOCKED",
+    "hate/threatening": "OTHER_BLOCKED",
+    "harassment": "OTHER_BLOCKED",
+    "harassment/threatening": "OTHER_BLOCKED",
+    "illicit": "OTHER_BLOCKED",
+    "illicit/violent": "GRAPHIC_VIOLENCE",
+}
+
 
 
 # ---------------------------------------------------------------------
@@ -1380,9 +1402,13 @@ class Filter(commands.Cog):
             if data is None:
                 _log.error(
                     "Gemini scan could not complete — every model failed (%s). "
-                    "This content was NOT classified and will pass through unscanned.",
+                    "Trying the OpenAI moderation fallback.",
                     ", ".join(attempted) or "no candidates",
                 )
+                fallback = await self._openai_moderate(items)
+                if fallback is not None:
+                    return fallback
+                _log.error("OpenAI moderation fallback also failed/unavailable — this content was NOT classified and will pass through unscanned.")
                 return "SCAN_FAILED"
 
             block = (data.get("promptFeedback") or {}).get("blockReason")
@@ -1391,8 +1417,9 @@ class Filter(commands.Cog):
                 return "CATEGORY=OTHER_BLOCKED; TEXT="
             candidates = data.get("candidates") or []
             if not candidates:
-                _log.error("Gemini scan returned no candidates — content was NOT classified")
-                return "SCAN_FAILED"
+                _log.error("Gemini scan returned no candidates — trying the OpenAI moderation fallback")
+                fallback = await self._openai_moderate(items)
+                return fallback if fallback is not None else "SCAN_FAILED"
             cand = candidates[0]
             if cand.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "IMAGE_SAFETY") and not (cand.get("content") or {}).get("parts"):
                 _log.warning("Gemini withheld an answer (%s) — treating as flagged", cand.get("finishReason"))
@@ -1403,11 +1430,65 @@ class Filter(commands.Cog):
             ).strip()
             return out
         except (aiohttp.ClientError, asyncio.TimeoutError, discord.HTTPException) as e:
-            _log.error("Gemini scan error (content NOT classified): %r", e)
-            return "SCAN_FAILED"
+            _log.error("Gemini scan error (%r) — trying the OpenAI moderation fallback", e)
+            fallback = await self._openai_moderate(items)
+            return fallback if fallback is not None else "SCAN_FAILED"
         except Exception:
-            _log.exception("Gemini scan crashed (content NOT classified)")
-            return "SCAN_FAILED"
+            _log.exception("Gemini scan crashed — trying the OpenAI moderation fallback")
+            fallback = await self._openai_moderate(items)
+            return fallback if fallback is not None else "SCAN_FAILED"
+
+    async def _openai_moderate(self, items: list[tuple[bytes, str]]) -> Optional[str]:
+        """Fallback classifier used only once Gemini has completely failed (every
+        model exhausted, no candidates, or a hard error) — OpenAI's moderation
+        endpoint is free to use and has its own separate quota from Gemini, so
+        it's a real second opinion rather than hitting the same wall twice.
+        Image-only (no video support there), and classification-only (no OCR,
+        so TEXT is always empty). Returns the same 'CATEGORY=...; TEXT=' shape
+        _ocr_multi's Gemini path uses, or None if it can't help (no key, no
+        image items, or the call itself failed) so the caller falls back to
+        the SCAN_FAILED sentinel."""
+        image_items = [(b, m) for b, m in items if m.startswith("image/")]
+        if not OPENAI_API_KEY or not image_items:
+            return None
+        content = [
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}}
+            for data, mime in image_items
+        ]
+        try:
+            timeout = aiohttp.ClientTimeout(total=IMAGE_OCR_TIMEOUT * 2)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    OPENAI_MODERATION_URL,
+                    headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"},
+                    json={"model": "omni-moderation-latest", "input": content},
+                ) as response:
+                    if response.status != 200:
+                        body = (await response.text())[:300].replace(OPENAI_API_KEY, "***")
+                        _log.warning("OpenAI moderation fallback failed: HTTP %s %s", response.status, body)
+                        return None
+                    result = await response.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            _log.warning("OpenAI moderation fallback error: %r", e)
+            return None
+        except Exception:
+            _log.exception("OpenAI moderation fallback crashed")
+            return None
+
+        best_cat, best_score = None, -1.0
+        for r in result.get("results") or []:
+            if not r.get("flagged"):
+                continue
+            scores = r.get("category_scores") or {}
+            for cat, is_flagged in (r.get("categories") or {}).items():
+                if is_flagged and scores.get(cat, 0) > best_score:
+                    best_cat, best_score = cat, scores.get(cat, 0)
+        if best_cat is None:
+            _log.warning("OpenAI moderation fallback succeeded: nothing flagged")
+            return "CATEGORY=NONE; TEXT="
+        mapped = OPENAI_CATEGORY_MAP.get(best_cat, "OTHER_BLOCKED")
+        _log.warning("OpenAI moderation fallback flagged content as %s (openai category: %s)", mapped, best_cat)
+        return f"CATEGORY={mapped}; TEXT="
 
     async def _check_image_attachments(
         self, message: discord.Message, filter_words: list[str], mode: str = "aggressive", nsfw: bool = False,
