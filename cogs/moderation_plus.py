@@ -5,7 +5,7 @@ Purges:   botpurge, selfpurge, purgeuser, purgelinks, purgeimages, purgecontains
 Channels: hide, unhide, topic
 Voice:    drag, moveall, deport
 Records:  auditlog, roleaudit, hbanlist, hbclear, untimeoutall
-Server:   tag add|del|list|<name>, emoji add|remove|info, setme
+Server:   tag add|del|list|<name>, emoji add|remove|info, steal, setme
 """
 
 import re
@@ -317,6 +317,81 @@ class ModerationPlus(commands.Cog):
         embed.add_field(name="Animated", value="yes" if emoji.animated else "no")
         embed.add_field(name="Created", value=discord.utils.format_dt(emoji.created_at, "R"))
         await ctx.send(embed=embed)
+
+    @commands.command(name="steal")
+    @commands.has_permissions(manage_expressions=True)
+    @commands.bot_has_permissions(manage_expressions=True)
+    async def steal(self, ctx: commands.Context, *, name: str = None):
+        """Reply to a message with a custom emoji (in its text, or as a
+        reaction on it) to add that emoji to this server. By default it's
+        named after the server's vanity invite (discord.gg/ima -> `ima`) —
+        pass your own name to override that."""
+        ref = ctx.message.reference
+        if not ref:
+            return await style.err(ctx, "Reply to a message that has the emoji you want to steal.")
+
+        source = ref.resolved
+        if not isinstance(source, discord.Message):
+            try:
+                source = await ctx.channel.fetch_message(ref.message_id)
+            except discord.HTTPException:
+                return await style.err(ctx, "Couldn't find the message you replied to.")
+
+        match = CUSTOM_EMOJI_RE.search(source.content or "")
+        animated = emoji_id = None
+        if match:
+            animated, emoji_id = match.group(1) == "a", match.group(3)
+        else:
+            # No emoji in the text — check for a custom emoji reaction instead.
+            for reaction in source.reactions:
+                e = reaction.emoji
+                if isinstance(e, (discord.Emoji, discord.PartialEmoji)) and getattr(e, "id", None):
+                    animated, emoji_id = e.animated, e.id
+                    break
+
+        if emoji_id is None:
+            return await style.err(ctx, "I couldn't find a custom emoji in that message, or as a reaction on it.")
+
+        url = f"https://cdn.discordapp.com/emojis/{emoji_id}.{'gif' if animated else 'png'}"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        return await style.err(ctx, "Couldn't download that emoji.")
+                    data = await resp.read()
+        except aiohttp.ClientError:
+            return await style.err(ctx, "Couldn't download that emoji.")
+        if len(data) > 256 * 1024:
+            return await style.err(ctx, "That emoji's image is over Discord's 256 KB limit — can't add it.")
+
+        if name:
+            new_name = name
+        else:
+            vanity = ctx.guild.vanity_url_code
+            if not vanity:
+                try:
+                    invite = await ctx.guild.vanity_invite()
+                    vanity = invite.code if invite else None
+                except (discord.Forbidden, discord.HTTPException):
+                    vanity = None
+            if not vanity:
+                return await style.err(
+                    ctx,
+                    "This server doesn't have a vanity URL set, so there's nothing to name it after — "
+                    "run `,steal <name>` to give it a name yourself.",
+                )
+            new_name = vanity
+
+        new_name = re.sub(r"[^A-Za-z0-9_]", "_", new_name).strip("_") or "emoji"
+        if len(new_name) < 2:
+            new_name = (new_name + "__")[:2]
+        new_name = new_name[:32]
+
+        try:
+            created = await ctx.guild.create_custom_emoji(name=new_name, image=data, reason=f"{ctx.author}: steal")
+        except discord.HTTPException as exc:
+            return await style.err(ctx, f"Discord refused: {exc}")
+        await style.ok(ctx, f"Stole it — added as {created}, named `{created.name}`.")
 
 
 async def setup(bot: commands.Bot):
