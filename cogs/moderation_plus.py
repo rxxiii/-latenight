@@ -389,7 +389,11 @@ class ModerationPlus(commands.Cog):
         added, failed = [], []
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
             for i, (animated, eid) in enumerate(found, start=1):
-                suffix = "" if len(found) == 1 else str(i)
+                # Discord emoji names can only be letters/digits/underscores
+                # (no "/" or spaces), so "/ima 1" becomes "ima_1" — closest
+                # legal equivalent, with the underscore standing in for the
+                # space between the vanity and the number.
+                suffix = "" if len(found) == 1 else f"_{i}"
                 new_name = (base[: 32 - len(suffix)] + suffix) if suffix else base[:32]
                 if len(new_name) < 2:
                     new_name = (new_name + "__")[:2]
