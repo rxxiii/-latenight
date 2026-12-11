@@ -296,6 +296,10 @@ IMAGE_OCR_TIMEOUT = 12
 # so it's a good second opinion when Gemini is down. It only classifies (no
 # OCR), so TEXT is always empty from this path.
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+# Separate on/off switch from the key itself, so the fallback can be toggled
+# off without touching (and risking losing) the actual key value in Railway.
+# Set OPENAI_FALLBACK_ENABLED=false to disable; unset/anything else = on.
+OPENAI_FALLBACK_ENABLED = os.getenv("OPENAI_FALLBACK_ENABLED", "true").strip().lower() != "false"
 OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
 # Custom, lower-than-OpenAI's-own bar for the sexual categories specifically
 # (see _openai_moderate) — this server has zero tolerance for nudity and
@@ -1489,7 +1493,7 @@ class Filter(commands.Cog):
         # per image instead, capped and rate-limited so a 60-frame GIF chunk
         # doesn't turn into 20 requests.
         image_items = [(b, m) for b, m in items if m.startswith("image/")][:6]
-        if not OPENAI_API_KEY or not image_items:
+        if not OPENAI_API_KEY or not OPENAI_FALLBACK_ENABLED or not image_items:
             return None
 
         async def classify_one(data: bytes, mime: str, session: aiohttp.ClientSession) -> Optional[dict]:

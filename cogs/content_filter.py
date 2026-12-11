@@ -32,6 +32,10 @@ GEMINI_FILES_URL = "https://generativelanguage.googleapis.com/v1beta"
 # OpenAI's moderation endpoint is free and has its own separate quota pool.
 # Images only (no video support there) and one image per request.
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+# Separate on/off switch from the key itself, so the fallback can be toggled
+# off without touching (and risking losing) the actual key value in Railway.
+# Set OPENAI_FALLBACK_ENABLED=false to disable; unset/anything else = on.
+OPENAI_FALLBACK_ENABLED = os.getenv("OPENAI_FALLBACK_ENABLED", "true").strip().lower() != "false"
 OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
 # Custom, lower-than-OpenAI's-own bar for the sexual categories specifically
 # (see _openai_fallback) — this server has zero tolerance for nudity and
@@ -382,7 +386,7 @@ class ContentFilter(commands.Cog):
         {'flagged', 'category', 'reason'} shape _classify's Gemini path
         returns, or None if it couldn't help (no key, or the call failed
         too) so the caller treats this exactly like a total scan failure."""
-        if not OPENAI_API_KEY:
+        if not OPENAI_API_KEY or not OPENAI_FALLBACK_ENABLED:
             return None
         if mime_type.startswith("image/"):
             images = [data]
