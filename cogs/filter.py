@@ -297,6 +297,10 @@ IMAGE_OCR_TIMEOUT = 12
 # OCR), so TEXT is always empty from this path.
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
+# Custom, lower-than-OpenAI's-own bar for the sexual categories specifically
+# (see _openai_moderate) — this server has zero tolerance for nudity and
+# OpenAI's default threshold missed real explicit content in production.
+SEXUAL_SCORE_THRESHOLD = 0.15
 OPENAI_CATEGORY_MAP = {
     "sexual": "SEXUAL",
     "sexual/minors": "OTHER_BLOCKED",
@@ -1495,12 +1499,24 @@ class Filter(commands.Cog):
             if not resp:
                 continue
             for r in resp.get("results") or []:
-                if not r.get("flagged"):
-                    continue
                 scores = r.get("category_scores") or {}
-                for cat, is_flagged in (r.get("categories") or {}).items():
+                categories = r.get("categories") or {}
+                _log.warning(
+                    "OpenAI raw scores — sexual=%.4f sexual/minors=%.4f violence=%.4f violence/graphic=%.4f",
+                    scores.get("sexual", 0), scores.get("sexual/minors", 0),
+                    scores.get("violence", 0), scores.get("violence/graphic", 0),
+                )
+                for cat, is_flagged in categories.items():
                     if is_flagged and scores.get(cat, 0) > best_score:
                         best_cat, best_score = cat, scores.get(cat, 0)
+                # OpenAI's own threshold for the sexual categories can miss
+                # borderline/close-up nudity — apply a lower custom bar on
+                # top of it for just those two categories (gore/violence/etc
+                # are already catching things correctly at OpenAI's default).
+                for cat in ("sexual", "sexual/minors"):
+                    score = scores.get(cat, 0)
+                    if score >= SEXUAL_SCORE_THRESHOLD and score > best_score:
+                        best_cat, best_score = cat, score
         if best_cat is None:
             _log.warning("OpenAI moderation fallback succeeded: nothing flagged")
             return "CATEGORY=NONE; TEXT="

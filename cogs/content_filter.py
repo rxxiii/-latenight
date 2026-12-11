@@ -33,6 +33,10 @@ GEMINI_FILES_URL = "https://generativelanguage.googleapis.com/v1beta"
 # Images only (no video support there) and one image per request.
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
+# Custom, lower-than-OpenAI's-own bar for the sexual categories specifically
+# (see _openai_fallback) — this server has zero tolerance for nudity and
+# OpenAI's default threshold missed real explicit content in production.
+SEXUAL_SCORE_THRESHOLD = 0.15
 OPENAI_CATEGORY_MAP = {
     "sexual": "nudity",
     "sexual/minors": "other_violation",
@@ -396,12 +400,30 @@ class ContentFilter(commands.Cog):
                 _log.warning("Content filter: OpenAI moderation fallback request error", exc_info=True)
                 continue
             for r in result.get("results") or []:
-                if not r.get("flagged"):
-                    continue
                 scores = r.get("category_scores") or {}
-                for cat, is_flagged in (r.get("categories") or {}).items():
+                categories = r.get("categories") or {}
+                _log.warning(
+                    "Content filter: OpenAI raw scores — sexual=%.4f sexual/minors=%.4f violence=%.4f violence/graphic=%.4f",
+                    scores.get("sexual", 0), scores.get("sexual/minors", 0),
+                    scores.get("violence", 0), scores.get("violence/graphic", 0),
+                )
+                for cat, is_flagged in categories.items():
                     if is_flagged and scores.get(cat, 0) > best_score:
                         best_cat, best_score = cat, scores.get(cat, 0)
+                # OpenAI's own "flagged" threshold for the sexual categories
+                # is tuned for general-purpose moderation and can miss
+                # borderline/close-up nudity — confirmed live: an explicit
+                # image got a "nothing flagged" verdict from OpenAI while
+                # Gemini was fully out of quota, so OpenAI was the only
+                # check running. This server wants zero tolerance on sexual
+                # content specifically, so apply a much lower custom bar on
+                # top of OpenAI's own threshold for just those two
+                # categories (doesn't touch gore/violence/etc — those are
+                # already catching things correctly).
+                for cat in ("sexual", "sexual/minors"):
+                    score = scores.get(cat, 0)
+                    if score >= SEXUAL_SCORE_THRESHOLD and score > best_score:
+                        best_cat, best_score = cat, score
 
         if best_cat is None:
             _log.warning("Content filter: OpenAI moderation fallback succeeded: nothing flagged")
