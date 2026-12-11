@@ -41,7 +41,14 @@ OPENAI_CATEGORY_MAP = {
     "sexual": "nudity",
     "sexual/minors": "other_violation",
     "violence/graphic": "gore",
-    "violence": "gore",
+    # Deliberately NOT mapping plain "violence" — OpenAI defines it broadly
+    # ("depicts death, violence, or physical injury"), not specifically
+    # graphic/explicit content. Confirmed live: it fired at 0.90 confidence
+    # on a normal face selfie on this horror-themed server (likely makeup/
+    # lighting/aesthetic, not anything actually violent), getting it
+    # deleted and the poster timed out. "violence/graphic" (the category
+    # that's actually about graphic/explicit depictions — what the
+    # original genital-cutting gore GIF hit) stays active.
     "self-harm": "other_violation",
     "self-harm/intent": "other_violation",
     "self-harm/instructions": "other_violation",
@@ -408,6 +415,8 @@ class ContentFilter(commands.Cog):
                     scores.get("violence", 0), scores.get("violence/graphic", 0),
                 )
                 for cat, is_flagged in categories.items():
+                    if cat == "violence":
+                        continue  # too broad/false-positive-prone — see OPENAI_CATEGORY_MAP comment
                     if is_flagged and scores.get(cat, 0) > best_score:
                         best_cat, best_score = cat, scores.get(cat, 0)
                 # OpenAI's own "flagged" threshold for the sexual categories

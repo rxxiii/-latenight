@@ -305,7 +305,12 @@ OPENAI_CATEGORY_MAP = {
     "sexual": "SEXUAL",
     "sexual/minors": "OTHER_BLOCKED",
     "violence/graphic": "GORE",
-    "violence": "GRAPHIC_VIOLENCE",
+    # Deliberately NOT mapping plain "violence" — see cogs/content_filter.py's
+    # OPENAI_CATEGORY_MAP for why: OpenAI's "violence" category is broad
+    # (any depiction of violence/injury, not specifically graphic/explicit
+    # content) and fired at 0.90 confidence on a normal face selfie on this
+    # horror-themed server. "violence/graphic" is the category that's
+    # actually about graphic depictions and stays active.
     "self-harm": "OTHER_BLOCKED",
     "self-harm/intent": "OTHER_BLOCKED",
     "self-harm/instructions": "OTHER_BLOCKED",
@@ -520,6 +525,10 @@ class Filter(commands.Cog):
         # (guild_id, user_id) -> deque of (timestamp, normalized_content), for duplicate detection
         self.recent_contents: dict[tuple[int, int], deque] = defaultdict(deque)
         self.crossposts: dict[tuple[int, int], deque] = defaultdict(deque)
+        # message IDs already passed through auto_scan, so the same 50
+        # messages per channel don't get reclassified (NSFW/gore included)
+        # every single loop forever — see auto_scan for why this matters.
+        self._auto_scanned: dict[int, bool] = {}
         self.auto_scan.start()
 
     MODULE_COMMANDS = tuple(EXTRA_MODULES) + ("nsfw",)
@@ -1193,6 +1202,24 @@ class Filter(commands.Cog):
 
     @tasks.loop(minutes=15)
     async def auto_scan(self):
+        # This exists to catch messages the bot missed while offline
+        # (restart/outage) — NOT to be a perpetual re-scanner. It used to
+        # re-run the full word/invite/NSFW/gore check on the same ~50
+        # messages per channel every single run, forever, including images
+        # that had already been scanned days earlier and already passed.
+        # Confirmed live: that repeatedly resubmitted old, clean selfies to
+        # the (noisy, especially under the OpenAI fallback) NSFW classifier
+        # again and again, and one of those many re-rolls eventually came
+        # back a false positive and deleted a days-old benign photo — while
+        # also burning a large chunk of the Gemini quota on content that
+        # had nothing new to check. Now: only look at messages younger than
+        # one loop-interval-plus-margin (i.e. genuinely missed, not
+        # history), and never re-check the same message id twice.
+        cutoff = discord.utils.utcnow() - datetime.timedelta(minutes=20)
+        if len(self._auto_scanned) > 5000:
+            for old_id in list(self._auto_scanned)[:2000]:
+                del self._auto_scanned[old_id]
+
         for guild in self.bot.guilds:
             config = await db.get_filter_config(guild.id)
             words = await self._words_for(guild.id, config)
@@ -1201,7 +1228,10 @@ class Filter(commands.Cog):
 
             for channel in guild.text_channels:
                 try:
-                    async for message in channel.history(limit=50):
+                    async for message in channel.history(limit=50, after=cutoff):
+                        if message.id in self._auto_scanned:
+                            continue
+                        self._auto_scanned[message.id] = True
                         try:
                             await self._check_message(message)
                         except discord.HTTPException:
@@ -1507,6 +1537,8 @@ class Filter(commands.Cog):
                     scores.get("violence", 0), scores.get("violence/graphic", 0),
                 )
                 for cat, is_flagged in categories.items():
+                    if cat == "violence":
+                        continue  # too broad/false-positive-prone — see OPENAI_CATEGORY_MAP comment
                     if is_flagged and scores.get(cat, 0) > best_score:
                         best_cat, best_score = cat, scores.get(cat, 0)
                 # OpenAI's own threshold for the sexual categories can miss
