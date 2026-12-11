@@ -324,9 +324,10 @@ class ModerationPlus(commands.Cog):
     async def steal(self, ctx: commands.Context, *, name: str = None):
         """Reply to a message with up to 50 custom emojis (in its text,
         and/or as reactions on it) to add all of them to this server in one
-        go. By default each is named after the server's vanity (set with
-        `,vanity set`, e.g. `/ima` -> `ima`, `ima2`, `ima3`, ...) — pass
-        your own name to use that as the base instead."""
+        go. Each is named after this server's Custom Vanity URL
+        (Server Settings -> boost perks, e.g. `/ima` -> `ima`, `ima2`,
+        `ima3`, ... — the number only shows up when stealing more than
+        one). Pass your own name to use that as the base instead."""
         ref = ctx.message.reference
         if not ref:
             return await style.err(ctx, "Reply to a message that has the emoji(s) you want to steal.")
@@ -364,25 +365,20 @@ class ModerationPlus(commands.Cog):
         if name:
             base = name
         else:
-            # Prefer the server's own vanity phrase (`,vanity set`) — most
-            # servers don't have the boost level for Discord's official
-            # vanity invite feature, so that's rarely set. Fall back to the
-            # real Discord vanity invite only if no phrase was configured.
-            row = await db.get_guild_config(ctx.guild.id)
-            vanity = row["vanity_phrase"] if row else None
+            # The server's actual Custom Vanity URL (Discord's own boost
+            # perk, Server Settings -> Enhance -> Custom Invite Link).
+            vanity = ctx.guild.vanity_url_code
             if not vanity:
-                vanity = ctx.guild.vanity_url_code
-                if not vanity:
-                    try:
-                        invite = await ctx.guild.vanity_invite()
-                        vanity = invite.code if invite else None
-                    except (discord.Forbidden, discord.HTTPException):
-                        vanity = None
+                try:
+                    invite = await ctx.guild.vanity_invite()
+                    vanity = invite.code if invite else None
+                except (discord.Forbidden, discord.HTTPException):
+                    vanity = None
             if not vanity:
                 return await style.err(
                     ctx,
-                    "This server doesn't have a vanity set — use `,vanity set <phrase>` to set one, "
-                    "or run `,steal <name>` to give it a name yourself.",
+                    "This server doesn't have a Custom Vanity URL set — "
+                    "run `,steal <name>` to give it a name yourself.",
                 )
             # Strip any "discord.gg/", ".gg/", or leading "/" so "/ima",
             # ".gg/ima", and "discord.gg/ima" all become just "ima".
