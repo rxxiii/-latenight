@@ -294,14 +294,18 @@ class Utility(commands.Cog):
                 pass
         await status.edit(content=f"✅ Gave {role.mention} to {done}/{len(targets)} member(s).")
 
-    @role.command(name="all", description="Give a role to every human member.")
+    @role.command(name="humans", aliases=["all"], description="Give a role to every human member who doesn't have it.")
     @commands.has_permissions(administrator=True)
-    async def role_all(self, ctx: commands.Context, *, role: discord.Role):
+    async def role_humans(self, ctx: commands.Context, *, role: discord.Role):
+        if ctx.interaction:
+            await ctx.interaction.response.defer()
         await self._bulk_role(ctx, role, [m for m in ctx.guild.members if not m.bot])
 
-    @role.command(name="bots", description="Give a role to every bot.")
+    @role.command(name="bots", description="Give a role to every bot that doesn't have it.")
     @commands.has_permissions(administrator=True)
     async def role_bots(self, ctx: commands.Context, *, role: discord.Role):
+        if ctx.interaction:
+            await ctx.interaction.response.defer()
         await self._bulk_role(ctx, role, [m for m in ctx.guild.members if m.bot])
 
     @role.command(name="has", description="Give a role to everyone who already has another role.")
