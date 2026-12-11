@@ -284,7 +284,10 @@ FILTER_OPTIONS = {
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 # Tried in order if a model is retired (HTTP 404); the first one that works is remembered.
-GEMINI_FALLBACK_MODELS = ("gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite")
+# gemini-2.5-flash-lite has been retired by Google (confirmed via live HTTP 404s
+# in production logs) — it's been removed so every scan doesn't waste its first
+# attempt on a model that will never come back.
+GEMINI_FALLBACK_MODELS = ("gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash")
 MAX_IMAGE_BYTES = 19 * 1024 * 1024
 IMAGE_OCR_TIMEOUT = 12
 
@@ -612,6 +615,32 @@ class Filter(commands.Cog):
                 await ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 pass
+
+    async def _log_scan_failure(self, message: discord.Message, kind: str):
+        """The NSFW scanner couldn't get a verdict at all (Gemini was down/rate-limited,
+        every fallback model failed, etc) — that used to mean the media silently passed
+        through unscanned with zero visibility. Flag it to the filter log channel so
+        staff know to take a look themselves instead of assuming it was checked."""
+        config = await db.get_filter_config(message.guild.id)
+        if not config["log_channel_id"]:
+            return
+        ch = message.guild.get_channel(config["log_channel_id"])
+        if not ch:
+            return
+        embed = discord.Embed(
+            title="⚠️ NSFW scan failed — needs manual review",
+            description=(
+                f"Couldn't finish scanning a {kind} from {message.author.mention} in "
+                f"{message.channel.mention} — the scan service was unavailable, so this "
+                f"was **not** automatically checked for nudity/gore.\n\n"
+                f"[Jump to message]({message.jump_url})"
+            ),
+            color=discord.Color.red(),
+        )
+        try:
+            await ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
 
     async def _check_modules(self, message: discord.Message, config) -> bool:
         """Evaluate the extra modules. Returns True if the message was actioned."""
@@ -1310,6 +1339,7 @@ class Filter(commands.Cog):
                 if m not in candidates_models:
                     candidates_models.append(m)
             data = None
+            attempted = []
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 for model in candidates_models:
                     url = (
@@ -1317,22 +1347,40 @@ class Filter(commands.Cog):
                         f"{urllib.parse.quote(model, safe='')}:generateContent"
                         f"?key={urllib.parse.quote(GEMINI_API_KEY, safe='')}"
                     )
-                    async with session.post(url, json=payload) as response:
-                        if response.status in (404, 429, 503):
-                            # retired model / out of quota / overloaded: quotas are per model, so try the next
-                            _log.warning("Gemini model %s unavailable (HTTP %s), trying the next one", model, response.status)
-                            continue
-                        if response.status >= 400:
-                            body = (await response.text())[:200].replace(GEMINI_API_KEY, "***")
-                            _log.warning("Gemini scan failed: HTTP %s %s", response.status, body)
-                            return ""
-                        data = await response.json(content_type=None)
+                    # 429/503 are often just a brief burst (several frame-chunks of the
+                    # same GIF hitting the API at once) rather than a hard quota wall —
+                    # one short retry on the SAME model before giving up on it clears
+                    # most of those without wasting a whole extra model slot.
+                    status = None
+                    for attempt in range(2):
+                        async with session.post(url, json=payload) as response:
+                            status = response.status
+                            if status in (429, 503) and attempt == 0:
+                                await asyncio.sleep(1.5)
+                                continue
+                            if status in (404, 429, 503):
+                                break
+                            if status >= 400:
+                                body = (await response.text())[:200].replace(GEMINI_API_KEY, "***")
+                                _log.warning("Gemini scan failed: HTTP %s %s", status, body)
+                                return ""
+                            data = await response.json(content_type=None)
+                            break
+                    if data is not None:
                         if self._gemini_model != model:
                             self._gemini_model = model
                             _log.warning("Gemini scanning is using model %s", model)
                         break
+                    # retired model / still out of quota / overloaded after the retry: try the next model
+                    attempted.append(f"{model}={status}")
+                    _log.warning("Gemini model %s unavailable (HTTP %s), trying the next one", model, status)
             if data is None:
-                return ""
+                _log.error(
+                    "Gemini scan could not complete — every model failed (%s). "
+                    "This content was NOT classified and will pass through unscanned.",
+                    ", ".join(attempted) or "no candidates",
+                )
+                return "SCAN_FAILED"
 
             block = (data.get("promptFeedback") or {}).get("blockReason")
             if block:
@@ -1340,7 +1388,8 @@ class Filter(commands.Cog):
                 return "CATEGORY=OTHER_BLOCKED; TEXT="
             candidates = data.get("candidates") or []
             if not candidates:
-                return ""
+                _log.error("Gemini scan returned no candidates — content was NOT classified")
+                return "SCAN_FAILED"
             cand = candidates[0]
             if cand.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "IMAGE_SAFETY") and not (cand.get("content") or {}).get("parts"):
                 _log.warning("Gemini withheld an answer (%s) — treating as flagged", cand.get("finishReason"))
@@ -1351,11 +1400,11 @@ class Filter(commands.Cog):
             ).strip()
             return out
         except (aiohttp.ClientError, asyncio.TimeoutError, discord.HTTPException) as e:
-            _log.warning("Gemini scan error: %r", e)
-            return ""
+            _log.error("Gemini scan error (content NOT classified): %r", e)
+            return "SCAN_FAILED"
         except Exception:
-            _log.exception("Gemini scan crashed")
-            return ""
+            _log.exception("Gemini scan crashed (content NOT classified)")
+            return "SCAN_FAILED"
 
     async def _check_image_attachments(
         self, message: discord.Message, filter_words: list[str], mode: str = "aggressive", nsfw: bool = False,
@@ -1366,11 +1415,15 @@ class Filter(commands.Cog):
         if not message.attachments or not GEMINI_API_KEY or not (filter_words or nsfw):
             return None
 
+        scan_failed = False
         for attachment in message.attachments:
             if skip_gifs and (attachment.filename.lower().endswith(".gif") or (attachment.content_type or "") == "image/gif"):
                 continue  # GIFs were already scanned frame-by-frame
             extracted = await self._ocr_attachment(attachment)
             if not extracted:
+                continue
+            if extracted == "SCAN_FAILED":
+                scan_failed = True
                 continue
 
             category_match = re.search(r"CATEGORY\s*=\s*([A-Z_]+)", extracted, re.IGNORECASE)
@@ -1384,6 +1437,8 @@ class Filter(commands.Cog):
                 if matched:
                     return "word", matched
 
+        if scan_failed and nsfw:
+            await self._log_scan_failure(message, "image")
         return None
 
     GIF_HOSTS = ("tenor.com", "giphy.com", "imgur.com", "gfycat.com", "klipy.com", "media.discordapp.net", "cdn.discordapp.com")
@@ -1398,7 +1453,11 @@ class Filter(commands.Cog):
         return re.sub(r"[-_+/.]+", " ", path)
 
     MAX_SCAN_FRAMES = 60
-    FRAMES_PER_REQUEST = 12
+    # Fewer, bigger chunks at lower concurrency — the old 12/4 combo could fire up to
+    # 20 near-simultaneous Gemini requests for a single GIF (5 chunks x up to 4 model
+    # fallbacks each), which was enough on its own to trip per-minute rate limits and
+    # make the whole scan fail open. 20/2 covers the same 60 frames in 3 chunks.
+    FRAMES_PER_REQUEST = 20
 
     async def _gif_frames(self, data: bytes) -> list[bytes]:
         """Every frame of a GIF/MP4 (downscaled), evenly thinned to MAX_SCAN_FRAMES if it has more."""
@@ -1433,7 +1492,7 @@ class Filter(commands.Cog):
     async def _scan_frames(self, frames: list[bytes]) -> list[str]:
         """Classify all frames, FRAMES_PER_REQUEST at a time, a few requests in parallel."""
         chunks = [frames[i:i + self.FRAMES_PER_REQUEST] for i in range(0, len(frames), self.FRAMES_PER_REQUEST)]
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(2)
 
         async def one(chunk):
             async with sem:
@@ -1499,6 +1558,7 @@ class Filter(commands.Cog):
         if not (GEMINI_API_KEY and sources and (nsfw or (use_ocr and words))):
             return None
 
+        scan_failed = False
         for kind, url in sources[:2]:
             data = await self._download(url)
             if not data:
@@ -1517,6 +1577,9 @@ class Filter(commands.Cog):
             for out in outs:
                 if not out:
                     continue
+                if out == "SCAN_FAILED":
+                    scan_failed = True
+                    continue
                 cat = re.search(r"CATEGORY\s*=\s*([A-Z_]+)", out, re.IGNORECASE)
                 if nsfw and cat and cat.group(1).upper() in self.NSFW_CATEGORIES:
                     return "nsfw", cat.group(1).upper()
@@ -1525,6 +1588,8 @@ class Filter(commands.Cog):
                     hit = find_filter_match((m.group(1) if m else out).strip(), words, mode)
                     if hit:
                         return "word", hit
+        if scan_failed and nsfw:
+            await self._log_scan_failure(message, "GIF/video")
         return None
 
     async def _check_message(self, message: discord.Message) -> bool:
