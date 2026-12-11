@@ -155,11 +155,13 @@ CREATE TABLE IF NOT EXISTS voicemaster_channels (
 CREATE TABLE IF NOT EXISTS antinuke_config (
     guild_id INTEGER PRIMARY KEY,
     enabled INTEGER DEFAULT 0,
-    vanity INTEGER DEFAULT 1,
-    botadd INTEGER DEFAULT 1,
-    ban INTEGER DEFAULT 1,
-    kick INTEGER DEFAULT 1,
-    role INTEGER DEFAULT 1,
+    -- Every module defaults OFF. Nothing here should act until an admin
+    -- explicitly turns it on themselves.
+    vanity INTEGER DEFAULT 0,
+    botadd INTEGER DEFAULT 0,
+    ban INTEGER DEFAULT 0,
+    kick INTEGER DEFAULT 0,
+    role INTEGER DEFAULT 0,
     log_channel_id INTEGER
 );
 
@@ -812,6 +814,47 @@ class Database:
         )
         await self.conn.commit()
 
+        # One-time: antinuke/antiraid used to ship with most protection
+        # modules defaulting to "enabled" (gated only by one master toggle
+        # with no confirmation), so turning the master switch on armed a
+        # pile of pre-picked punishments nobody had actually chosen. Force
+        # every guild back to a clean, fully-disabled slate across both
+        # systems — nothing acts again until it's explicitly turned on.
+        cur = await self.conn.execute("SELECT 1 FROM schema_flags WHERE name = 'antinuke_antiraid_full_reset'")
+        if await cur.fetchone() is None:
+            await self.conn.execute(
+                "UPDATE antinuke_config SET enabled = 0, vanity = 0, botadd = 0, "
+                "ban = 0, kick = 0, role = 0, channel = 0, permguard = 0"
+            )
+            await self.conn.execute(
+                "UPDATE antiraid_config SET enabled = 0, massjoin = 0, username = 0, "
+                "dehoist = 0, massmention = 0, unverifiedbot = 0, avatar = 0, "
+                "selfbot = 0, raid_mode = 0"
+            )
+            cur2 = await self.conn.execute(
+                "SELECT guild_id, opts FROM antinuke_config "
+                "WHERE opts IS NOT NULL AND opts != '{}'"
+            )
+            for row in await cur2.fetchall():
+                try:
+                    data = json.loads(row["opts"] or "{}")
+                except (ValueError, TypeError):
+                    continue
+                modules = data.get("modules")
+                if isinstance(modules, dict):
+                    changed = False
+                    for mod in modules.values():
+                        if isinstance(mod, dict) and mod.get("enabled"):
+                            mod["enabled"] = 0
+                            changed = True
+                    if changed:
+                        await self.conn.execute(
+                            "UPDATE antinuke_config SET opts = ? WHERE guild_id = ?",
+                            (json.dumps(data), row["guild_id"]),
+                        )
+            await self.conn.execute("INSERT INTO schema_flags (name) VALUES ('antinuke_antiraid_full_reset')")
+            await self.conn.commit()
+
     # ============================================================
     # GUILD CONFIG
     # ============================================================
@@ -1382,9 +1425,15 @@ class Database:
         row = await cur.fetchone()
 
         if row is None:
+            # Explicit zeros, not just the bare INSERT relying on each
+            # column's own DEFAULT — a couple of these columns were
+            # originally added with DEFAULT 1 and a column's default can't
+            # be changed in SQLite without a table rebuild, so a brand new
+            # guild would otherwise still inherit "enabled" for those.
             await self.conn.execute(
                 "INSERT OR IGNORE INTO antinuke_config "
-                "(guild_id) VALUES (?)",
+                "(guild_id, enabled, vanity, botadd, ban, kick, role, channel, permguard) "
+                "VALUES (?, 0, 0, 0, 0, 0, 0, 0, 0)",
                 (guild_id,),
             )
             await self.conn.commit()
@@ -1462,9 +1511,16 @@ class Database:
         row = await cur.fetchone()
 
         if row is None:
+            # Explicit zeros, not just the bare INSERT relying on each
+            # column's own DEFAULT — "massjoin" and "selfbot" were originally
+            # added with DEFAULT 1 and a column's default can't be changed in
+            # SQLite without a table rebuild, so a brand new guild would
+            # otherwise still inherit those as "enabled".
             await self.conn.execute(
                 "INSERT OR IGNORE INTO antiraid_config "
-                "(guild_id) VALUES (?)",
+                "(guild_id, enabled, massjoin, username, dehoist, massmention, "
+                "unverifiedbot, avatar, selfbot, raid_mode) "
+                "VALUES (?, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
                 (guild_id,),
             )
             await self.conn.commit()

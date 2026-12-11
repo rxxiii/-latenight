@@ -271,7 +271,7 @@ class SelfbotModal(discord.ui.Modal, title="Configure Module"):
         super().__init__()
         self.cog = cog
         self.guild_id = guild_id
-        self.enabled = discord.ui.Checkbox(default=bool(_row(config, "selfbot", 1)))
+        self.enabled = discord.ui.Checkbox(default=bool(_row(config, "selfbot", 0)))
         self.add_item(discord.ui.Label(text="Enabled", description="Detect selfbot / user-token / rogue-bot spam raids", component=self.enabled))
         self.punishment = discord.ui.RadioGroup(options=_action_options(_row(config, "selfbot_action", "ban")))
         self.add_item(discord.ui.Label(text="Punishment", component=self.punishment))
@@ -362,7 +362,7 @@ class AntiraidView(discord.ui.LayoutView):
             ("Default Avatar", f"{'Enabled' if config['avatar'] else 'Disabled'} · {config['avatar_action']}", AvatarModal),
             ("Username Filter", f"{'Enabled' if _row(config, 'username', 0) else 'Disabled'} · {_row(config, 'username_action', 'kick')}", UsernameModal),
             ("Mass Mention", f"{'Enabled' if config['massmention'] else 'Disabled'} · {config['massmention_limit']}+ → {config['massmention_action']}", MassMentionModal),
-            ("Selfbot/Token Spam", f"{'Enabled' if _row(config, 'selfbot', 1) else 'Disabled'} · {_row(config, 'selfbot_action', 'ban')}", SelfbotModal),
+            ("Selfbot/Token Spam", f"{'Enabled' if _row(config, 'selfbot', 0) else 'Disabled'} · {_row(config, 'selfbot_action', 'ban')}", SelfbotModal),
         ]
         for label, status, modal_cls in rows:
             text = discord.ui.TextDisplay(f"**{label}**\n{status}")
@@ -570,7 +570,7 @@ class AntiRaid(commands.Cog):
         embed.add_field(name="Min account age", value=f"{config['min_account_age_days']} days → {config['newaccounts_action']}")
         embed.add_field(name="No-avatar filter", value=f"{'✅' if config['avatar'] else '❌'} → {config['avatar_action']}")
         embed.add_field(name="Selfbot/token spam", value=(
-            f"{'✅' if _row(config, 'selfbot', 1) else '❌'} {_row(config, 'selfbot_messages', 6)} msgs/"
+            f"{'✅' if _row(config, 'selfbot', 0) else '❌'} {_row(config, 'selfbot_messages', 6)} msgs/"
             f"{_row(config, 'selfbot_seconds', 8)}s, {_row(config, 'selfbot_channels', 3)}+ channels → {_row(config, 'selfbot_action', 'ban')}"))
         embed.add_field(name="Lockdown", value="🔒 active" if config["lockdown"] else "off")
         embed.add_field(name="Logs", value=f"<#{config['log_channel_id']}>" if config["log_channel_id"] else "not set")
@@ -1051,7 +1051,7 @@ class AntiRaid(commands.Cog):
         if key in self.sb_handling:
             return
         config = await db.get_antiraid_config(message.guild.id)
-        if not config["enabled"] or not _row(config, "selfbot", 1):
+        if not config["enabled"] or not _row(config, "selfbot", 0):
             return
         if member.id == message.guild.owner_id:
             return

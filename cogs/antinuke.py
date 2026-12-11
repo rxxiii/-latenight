@@ -21,24 +21,26 @@ PUNISH_DESCS = {"ban": "Ban the user", "kick": "Kick the user", "strip": "Remove
 #                            default_do, default_threshold, default_time, default_cmdprotect)
 # ============================================================
 MODULE_DEFS = {
-    "ban":            ("member", "Ban", "Punish members who ban others in bulk", "ban", True, "strip", 3, 60, True),
-    "kick":           ("member", "Kick", "Punish members who kick others in bulk", "kick", True, "strip", 1, 60, True),
-    "timeout":        ("member", "Timeout", "Punish members who time out others in bulk", "timeout", True, "strip", 3, 60, True),
-    "mute":           ("member", "Mute", "Strip roles when a member mutes others in bulk", "mute", True, "strip", 3, 60, False),
+    # Every module here defaults to OFF (the 5th field, default_enabled) —
+    # nothing should act until an admin explicitly turns it on themselves.
+    "ban":            ("member", "Ban", "Punish members who ban others in bulk", "ban", False, "strip", 3, 60, True),
+    "kick":           ("member", "Kick", "Punish members who kick others in bulk", "kick", False, "strip", 1, 60, True),
+    "timeout":        ("member", "Timeout", "Punish members who time out others in bulk", "timeout", False, "strip", 3, 60, True),
+    "mute":           ("member", "Mute", "Strip roles when a member mutes others in bulk", "mute", False, "strip", 3, 60, False),
     "prune":          ("member", "Prune", "Punish members who prune others", "prune", False, "strip", 1, 60, False),
 
-    "channel_create": ("structure", "Channel Create", "Stop mass channel creation", "channel create", True, "strip", 1, 60, True),
-    "channel_delete": ("structure", "Channel Delete", "Stop mass channel deletion", "channel delete", True, "strip", 1, 60, True),
-    "channel_update": ("structure", "Channel Update", "Stop mass channel permission edits", "channel update", True, "strip", 1, 60, False),
-    "role_create":    ("structure", "Role Create", "Stop mass role creation", "role create", True, "strip", 2, 60, True),
-    "role_delete":    ("structure", "Role Delete", "Stop mass role deletion", "role delete", True, "strip", 2, 60, True),
-    "role_update":    ("structure", "Role Update", "Stop mass role permission edits", "role update", True, "strip", 1, 60, False),
-    "emoji":          ("structure", "Emoji", "Stop mass emoji and sticker deletion", "emoji/sticker", True, "strip", 1, 60, False),
+    "channel_create": ("structure", "Channel Create", "Stop mass channel creation", "channel create", False, "strip", 1, 60, True),
+    "channel_delete": ("structure", "Channel Delete", "Stop mass channel deletion", "channel delete", False, "strip", 1, 60, True),
+    "channel_update": ("structure", "Channel Update", "Stop mass channel permission edits", "channel update", False, "strip", 1, 60, False),
+    "role_create":    ("structure", "Role Create", "Stop mass role creation", "role create", False, "strip", 2, 60, True),
+    "role_delete":    ("structure", "Role Delete", "Stop mass role deletion", "role delete", False, "strip", 2, 60, True),
+    "role_update":    ("structure", "Role Update", "Stop mass role permission edits", "role update", False, "strip", 1, 60, False),
+    "emoji":          ("structure", "Emoji", "Stop mass emoji and sticker deletion", "emoji/sticker", False, "strip", 1, 60, False),
     "invite_delete":  ("structure", "Invite Delete", "Stop invites being mass deleted", "invite delete", False, "strip", 1, 60, False),
 
     "botadd":         ("integrations", "Bot Add", "Punish members who add bots", "bot add", False, "strip", 1, 60, False),
-    "vanity":         ("integrations", "Vanity", "Stop the vanity URL being changed", "vanity change", True, "strip", 1, 60, False),
-    "webhook":        ("integrations", "Webhook", "Stop webhooks being created", "webhook create", True, "strip", 1, 60, True),
+    "vanity":         ("integrations", "Vanity", "Stop the vanity URL being changed", "vanity change", False, "strip", 1, 60, False),
+    "webhook":        ("integrations", "Webhook", "Stop webhooks being created", "webhook create", False, "strip", 1, 60, True),
     "webhook_spam":   ("integrations", "Webhook Spam", "Stop webhooks spamming messages", "webhook message", False, "strip", 5, 10, False),
     "external_apps":  ("integrations", "External Apps", "Stop external apps and bots joining", "integration add", False, "strip", 1, 60, False),
 }
