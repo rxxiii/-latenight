@@ -1448,41 +1448,59 @@ class Filter(commands.Cog):
         _ocr_multi's Gemini path uses, or None if it can't help (no key, no
         image items, or the call itself failed) so the caller falls back to
         the SCAN_FAILED sentinel."""
-        image_items = [(b, m) for b, m in items if m.startswith("image/")]
+        # The moderation endpoint only accepts ONE image per request ("Number of
+        # images exceeds maximum of 1" — found live in production logs), unlike
+        # Gemini which takes a whole batch in one call. So this fires one request
+        # per image instead, capped and rate-limited so a 60-frame GIF chunk
+        # doesn't turn into 20 requests.
+        image_items = [(b, m) for b, m in items if m.startswith("image/")][:6]
         if not OPENAI_API_KEY or not image_items:
             return None
-        content = [
-            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}}
-            for data, mime in image_items
-        ]
-        try:
-            timeout = aiohttp.ClientTimeout(total=IMAGE_OCR_TIMEOUT * 2)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+
+        async def classify_one(data: bytes, mime: str, session: aiohttp.ClientSession) -> Optional[dict]:
+            url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+            try:
                 async with session.post(
                     OPENAI_MODERATION_URL,
                     headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"},
-                    json={"model": "omni-moderation-latest", "input": content},
+                    json={"model": "omni-moderation-latest", "input": [{"type": "image_url", "image_url": {"url": url}}]},
                 ) as response:
                     if response.status != 200:
                         body = (await response.text())[:300].replace(OPENAI_API_KEY, "***")
                         _log.warning("OpenAI moderation fallback failed: HTTP %s %s", response.status, body)
                         return None
-                    result = await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            _log.warning("OpenAI moderation fallback error: %r", e)
-            return None
-        except Exception:
-            _log.exception("OpenAI moderation fallback crashed")
-            return None
+                    return await response.json(content_type=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                _log.warning("OpenAI moderation fallback error: %r", e)
+                return None
+            except Exception:
+                _log.exception("OpenAI moderation fallback crashed")
+                return None
+
+        sem = asyncio.Semaphore(2)
+
+        async def bound_classify(data: bytes, mime: str, session: aiohttp.ClientSession) -> Optional[dict]:
+            async with sem:
+                return await classify_one(data, mime, session)
+
+        timeout = aiohttp.ClientTimeout(total=IMAGE_OCR_TIMEOUT * 2)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            responses = await asyncio.gather(*(bound_classify(d, m, session) for d, m in image_items))
+
+        if all(r is None for r in responses):
+            return None  # every request failed outright — let the caller fall back to SCAN_FAILED
 
         best_cat, best_score = None, -1.0
-        for r in result.get("results") or []:
-            if not r.get("flagged"):
+        for resp in responses:
+            if not resp:
                 continue
-            scores = r.get("category_scores") or {}
-            for cat, is_flagged in (r.get("categories") or {}).items():
-                if is_flagged and scores.get(cat, 0) > best_score:
-                    best_cat, best_score = cat, scores.get(cat, 0)
+            for r in resp.get("results") or []:
+                if not r.get("flagged"):
+                    continue
+                scores = r.get("category_scores") or {}
+                for cat, is_flagged in (r.get("categories") or {}).items():
+                    if is_flagged and scores.get(cat, 0) > best_score:
+                        best_cat, best_score = cat, scores.get(cat, 0)
         if best_cat is None:
             _log.warning("OpenAI moderation fallback succeeded: nothing flagged")
             return "CATEGORY=NONE; TEXT="
