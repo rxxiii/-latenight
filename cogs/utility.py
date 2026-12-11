@@ -1,3 +1,4 @@
+import re
 import time
 
 import discord
@@ -6,6 +7,8 @@ from discord.ext import commands
 
 from database import db
 from cogs.moderation import hierarchy_ok
+
+CUSTOM_EMOJI_RE = re.compile(r"<(a?):(\w+):(\d+)>")
 
 
 
@@ -186,21 +189,52 @@ class Utility(commands.Cog):
         await ctx.send(f"Role renamed to **{new_name}**.", allowed_mentions=_no_role_pings())
 
     @role.command(name="icon")
-    @app_commands.describe(role="Role to set an icon on", image_url="Direct URL to a PNG/JPG (server needs enough boosts for role icons)")
-    async def role_icon(self, ctx: commands.Context, role: discord.Role, image_url: str):
-        if role.position >= ctx.guild.me.top_role.position:
-            return await ctx.send("That role is higher than or equal to my own top role — I can't manage it.", allowed_mentions=_no_role_pings())
+    @commands.has_permissions(manage_roles=True)
+    @commands.bot_has_permissions(manage_roles=True)
+    @app_commands.describe(role="Role to set an icon on", icon="An emoji (built-in or custom), or a direct image URL")
+    async def role_icon(self, ctx: commands.Context, role: str, *, icon: str):
+        """Set a role's icon from an emoji (built-in or custom) or a direct
+        image URL — needs enough server boosts to unlock role icons."""
+        found_role = await find_role(ctx.guild, role)
+        if found_role is None:
+            return await ctx.send(f"Couldn't find a role matching `{role}`.", allowed_mentions=_no_role_pings())
+        error = self._role_manageable(ctx, found_role)
+        if error:
+            return await ctx.send(error, allowed_mentions=_no_role_pings())
         if "ROLE_ICONS" not in ctx.guild.features:
             return await ctx.send("This server doesn't have enough boosts to unlock role icons.", allowed_mentions=_no_role_pings())
-        import aiohttp
+
+        icon = icon.strip()
+        custom = CUSTOM_EMOJI_RE.fullmatch(icon)
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(image_url) as resp:
-                    if resp.status != 200:
-                        return await ctx.send("Couldn't download that image.", allowed_mentions=_no_role_pings())
-                    image_bytes = await resp.read()
-            await role.edit(display_icon=image_bytes, reason=f"Icon set by {ctx.author}")
-            await ctx.send(f"Icon set for {role.mention}.", allowed_mentions=_no_role_pings())
+            if custom:
+                animated = custom.group(1) == "a"
+                if animated:
+                    return await ctx.send(
+                        "Role icons can't be animated — use a static custom emoji, "
+                        "a built-in emoji, or an image URL instead.",
+                        allowed_mentions=_no_role_pings(),
+                    )
+                emoji_url = f"https://cdn.discordapp.com/emojis/{custom.group(3)}.png"
+                import aiohttp
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(emoji_url) as resp:
+                        if resp.status != 200:
+                            return await ctx.send("Couldn't download that emoji.", allowed_mentions=_no_role_pings())
+                        display_icon = await resp.read()
+            elif icon.lower().startswith(("http://", "https://")):
+                import aiohttp
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(icon) as resp:
+                        if resp.status != 200:
+                            return await ctx.send("Couldn't download that image.", allowed_mentions=_no_role_pings())
+                        display_icon = await resp.read()
+            else:
+                # Anything else is treated as a built-in unicode emoji —
+                # discord.py accepts that directly as display_icon.
+                display_icon = icon
+            await found_role.edit(display_icon=display_icon, reason=f"Icon set by {ctx.author}")
+            await ctx.send(f"Icon set for {found_role.mention}.", allowed_mentions=_no_role_pings())
         except discord.HTTPException as e:
             await ctx.send(f"Couldn't set that icon: {e}", allowed_mentions=_no_role_pings())
 
