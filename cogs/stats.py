@@ -355,7 +355,7 @@ class Stats(commands.Cog):
         embed, file = await view.build()
         view.message = await ctx.send(embed=embed, file=file, view=view) if file else await ctx.send(embed=embed, view=view)
 
-    @commands.command(name="serverstats", aliases=["sstats", "st", "t", "m"])
+    @commands.command(name="serverstats", aliases=["sstats", "st", "t", "m", "sm"])
     async def serverstats(self, ctx: commands.Context):
         """Show server-wide message/voice leaderboards — pick a category
         from the dropdown and a lookback window with the buttons."""
