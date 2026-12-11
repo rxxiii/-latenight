@@ -324,10 +324,9 @@ class ModerationPlus(commands.Cog):
     async def steal(self, ctx: commands.Context, *, name: str = None):
         """Reply to a message with up to 50 custom emojis (in its text,
         and/or as reactions on it) to add all of them to this server in one
-        go. Each is named after this server's Custom Vanity URL
-        (Server Settings -> boost perks, e.g. `/ima` -> `ima`, `ima2`,
-        `ima3`, ... — the number only shows up when stealing more than
-        one). Pass your own name to use that as the base instead."""
+        go. Every one is named after this server's Custom Vanity URL
+        (Server Settings -> boost perks, e.g. `/ima` -> `ima`). Pass your
+        own name to use that instead."""
         ref = ctx.message.reference
         if not ref:
             return await style.err(ctx, "Reply to a message that has the emoji(s) you want to steal.")
@@ -385,18 +384,15 @@ class ModerationPlus(commands.Cog):
             base = re.sub(r"^(?:https?://)?(?:discord\.gg|\.gg)?/*", "", vanity.strip(), flags=re.I)
 
         base = re.sub(r"[^A-Za-z0-9_]", "_", base).strip("_") or "emoji"
+        new_name = base[:32]
+        if len(new_name) < 2:
+            new_name = (new_name + "__")[:2]
 
         added, failed = [], []
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            for i, (animated, eid) in enumerate(found, start=1):
-                # Discord emoji names can only be letters/digits/underscores
-                # (no "/" or spaces), so "/ima 1" becomes "ima_1" — closest
-                # legal equivalent, with the underscore standing in for the
-                # space between the vanity and the number.
-                suffix = "" if len(found) == 1 else f"_{i}"
-                new_name = (base[: 32 - len(suffix)] + suffix) if suffix else base[:32]
-                if len(new_name) < 2:
-                    new_name = (new_name + "__")[:2]
+            for animated, eid in found:
+                # Every stolen emoji gets the same name — Discord allows
+                # duplicate emoji names within a guild, so no number needed.
 
                 url = f"https://cdn.discordapp.com/emojis/{eid}.{'gif' if animated else 'png'}"
                 try:
