@@ -110,6 +110,7 @@ class BleedClone(commands.Bot):
             command_prefix=get_prefix,
             intents=intents,
             help_command=None,  # replaced by cogs/help.py
+            case_insensitive=True,  # ,Lock / ,LOCK / ,lock all resolve the same
         )
 
         self.failed_extensions: list[str] = []

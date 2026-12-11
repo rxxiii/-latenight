@@ -368,24 +368,26 @@ class Family(commands.Cog):
 
     @commands.command(name="runaway")
     async def runaway(self, ctx: commands.Context, member: discord.Member = None):
-        """Leave your parent's family."""
-        if member is None:
-            return await style.err(ctx, "Run away from who? `,runaway @parent`")
-
+        """Leave your parent's family. Runs away from your actual parent
+        automatically — a target only matters if you want to double-check
+        who that is."""
         actual_parent_id = await db.get_parent(ctx.author.id)
-        if actual_parent_id != member.id:
+        if actual_parent_id is None:
+            return await style.err(ctx, "You don't have a parent to run away from.")
+        if member is not None and member.id != actual_parent_id:
             return await style.err(ctx, f"**{member.display_name}** isn't your parent.")
 
+        parent_name, _ = await _node_info(self.bot, actual_parent_id)
         accepted = await self._confirm(
             ctx, ctx.author,
-            f"⚠️ {ctx.author.mention}: Are you sure you want to run away from {member.mention}?",
+            f"⚠️ {ctx.author.mention}: Are you sure you want to run away from **{parent_name}**?",
             "Run Away",
         )
         if not accepted:
             return
 
-        await db.remove_adoption(member.id, ctx.author.id)
-        await style.ok(ctx, f"🏃 {ctx.author.mention} ran away from {member.mention}'s family.")
+        await db.remove_adoption(actual_parent_id, ctx.author.id)
+        await style.ok(ctx, f"🏃 {ctx.author.mention} ran away from **{parent_name}**'s family.")
 
     # ---------------- family tree ----------------
 
