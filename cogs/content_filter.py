@@ -37,27 +37,26 @@ OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
 # (see _openai_fallback) — this server has zero tolerance for nudity and
 # OpenAI's default threshold missed real explicit content in production.
 SEXUAL_SCORE_THRESHOLD = 0.15
+# Explicit allow-list, per the user's own instructions: only act on actual
+# blood/gore (including things like a "blood wall" — blood smeared/drawn
+# somewhere, not just a wound), body parts being cut or bleeding, actual
+# suicide/self-harm, and nudity/genitals. Everything else OpenAI's
+# moderation endpoint flags (hate, harassment, illicit, generic "violence"
+# that isn't graphic) is deliberately ignored — "violence" alone was
+# already proven to false-positive on normal horror-aesthetic selfies on
+# this server.
+ALLOWED_OPENAI_CATEGORIES = {
+    "sexual", "sexual/minors",
+    "violence/graphic",
+    "self-harm", "self-harm/intent", "self-harm/instructions",
+}
 OPENAI_CATEGORY_MAP = {
     "sexual": "nudity",
     "sexual/minors": "other_violation",
     "violence/graphic": "gore",
-    # Deliberately NOT mapping plain "violence" — OpenAI defines it broadly
-    # ("depicts death, violence, or physical injury"), not specifically
-    # graphic/explicit content. Confirmed live: it fired at 0.90 confidence
-    # on a normal face selfie on this horror-themed server (likely makeup/
-    # lighting/aesthetic, not anything actually violent), getting it
-    # deleted and the poster timed out. "violence/graphic" (the category
-    # that's actually about graphic/explicit depictions — what the
-    # original genital-cutting gore GIF hit) stays active.
     "self-harm": "other_violation",
     "self-harm/intent": "other_violation",
     "self-harm/instructions": "other_violation",
-    "hate": "other_violation",
-    "hate/threatening": "other_violation",
-    "harassment": "other_violation",
-    "harassment/threatening": "other_violation",
-    "illicit": "other_violation",
-    "illicit/violent": "gore",
 }
 
 # Gemini's inline (base64-in-request) upload limit is ~20MB — anything under
@@ -410,13 +409,15 @@ class ContentFilter(commands.Cog):
                 scores = r.get("category_scores") or {}
                 categories = r.get("categories") or {}
                 _log.warning(
-                    "Content filter: OpenAI raw scores — sexual=%.4f sexual/minors=%.4f violence=%.4f violence/graphic=%.4f",
+                    "Content filter: OpenAI raw scores — sexual=%.4f sexual/minors=%.4f violence=%.4f "
+                    "violence/graphic=%.4f self-harm=%.4f self-harm/intent=%.4f",
                     scores.get("sexual", 0), scores.get("sexual/minors", 0),
                     scores.get("violence", 0), scores.get("violence/graphic", 0),
+                    scores.get("self-harm", 0), scores.get("self-harm/intent", 0),
                 )
                 for cat, is_flagged in categories.items():
-                    if cat == "violence":
-                        continue  # too broad/false-positive-prone — see OPENAI_CATEGORY_MAP comment
+                    if cat not in ALLOWED_OPENAI_CATEGORIES:
+                        continue  # out of scope per user's instructions — only gore/cutting/bleeding, actual suicide, and nudity
                     if is_flagged and scores.get(cat, 0) > best_score:
                         best_cat, best_score = cat, scores.get(cat, 0)
                 # OpenAI's own "flagged" threshold for the sexual categories

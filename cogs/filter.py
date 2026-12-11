@@ -301,25 +301,24 @@ OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
 # (see _openai_moderate) — this server has zero tolerance for nudity and
 # OpenAI's default threshold missed real explicit content in production.
 SEXUAL_SCORE_THRESHOLD = 0.15
+# Explicit allow-list, per the user's own instructions: only act on actual
+# blood/gore (including a "blood wall" — blood smeared/drawn somewhere, not
+# just a wound), body parts being cut or bleeding, actual suicide/self-harm,
+# and nudity/genitals. Everything else (hate, harassment, illicit, generic
+# "violence" that isn't graphic) is deliberately ignored — "violence" alone
+# already false-positived on normal horror-aesthetic selfies on this server.
+ALLOWED_OPENAI_CATEGORIES = {
+    "sexual", "sexual/minors",
+    "violence/graphic",
+    "self-harm", "self-harm/intent", "self-harm/instructions",
+}
 OPENAI_CATEGORY_MAP = {
     "sexual": "SEXUAL",
     "sexual/minors": "OTHER_BLOCKED",
     "violence/graphic": "GORE",
-    # Deliberately NOT mapping plain "violence" — see cogs/content_filter.py's
-    # OPENAI_CATEGORY_MAP for why: OpenAI's "violence" category is broad
-    # (any depiction of violence/injury, not specifically graphic/explicit
-    # content) and fired at 0.90 confidence on a normal face selfie on this
-    # horror-themed server. "violence/graphic" is the category that's
-    # actually about graphic depictions and stays active.
     "self-harm": "OTHER_BLOCKED",
     "self-harm/intent": "OTHER_BLOCKED",
     "self-harm/instructions": "OTHER_BLOCKED",
-    "hate": "OTHER_BLOCKED",
-    "hate/threatening": "OTHER_BLOCKED",
-    "harassment": "OTHER_BLOCKED",
-    "harassment/threatening": "OTHER_BLOCKED",
-    "illicit": "OTHER_BLOCKED",
-    "illicit/violent": "GRAPHIC_VIOLENCE",
 }
 
 
@@ -1532,13 +1531,15 @@ class Filter(commands.Cog):
                 scores = r.get("category_scores") or {}
                 categories = r.get("categories") or {}
                 _log.warning(
-                    "OpenAI raw scores — sexual=%.4f sexual/minors=%.4f violence=%.4f violence/graphic=%.4f",
+                    "OpenAI raw scores — sexual=%.4f sexual/minors=%.4f violence=%.4f "
+                    "violence/graphic=%.4f self-harm=%.4f self-harm/intent=%.4f",
                     scores.get("sexual", 0), scores.get("sexual/minors", 0),
                     scores.get("violence", 0), scores.get("violence/graphic", 0),
+                    scores.get("self-harm", 0), scores.get("self-harm/intent", 0),
                 )
                 for cat, is_flagged in categories.items():
-                    if cat == "violence":
-                        continue  # too broad/false-positive-prone — see OPENAI_CATEGORY_MAP comment
+                    if cat not in ALLOWED_OPENAI_CATEGORIES:
+                        continue  # out of scope per user's instructions — only gore/cutting/bleeding, actual suicide, and nudity
                     if is_flagged and scores.get(cat, 0) > best_score:
                         best_cat, best_score = cat, scores.get(cat, 0)
                 # OpenAI's own threshold for the sexual categories can miss
