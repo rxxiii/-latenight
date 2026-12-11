@@ -677,6 +677,19 @@ class Database:
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = aiosqlite.Row
 
+        # No PRAGMAs were ever set, so every command was running on SQLite's
+        # default journal mode (full fsync to disk on every single commit —
+        # and nearly every command does several sequential writes, each
+        # with its own commit). On Railway's mounted Volume that fsync
+        # latency adds up fast and is the main reason commands felt slow.
+        # WAL mode batches/checkpoints writes instead of fsyncing per-commit,
+        # synchronous=NORMAL is the standard safe-with-WAL tradeoff, and
+        # busy_timeout makes concurrent access wait briefly and retry
+        # instead of immediately erroring with "database is locked".
+        await self.conn.execute("PRAGMA journal_mode=WAL")
+        await self.conn.execute("PRAGMA synchronous=NORMAL")
+        await self.conn.execute("PRAGMA busy_timeout=5000")
+
         await self.conn.executescript(SCHEMA)
         await self.conn.commit()
 
