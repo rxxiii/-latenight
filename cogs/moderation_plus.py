@@ -322,13 +322,14 @@ class ModerationPlus(commands.Cog):
     @commands.has_permissions(manage_expressions=True)
     @commands.bot_has_permissions(manage_expressions=True)
     async def steal(self, ctx: commands.Context, *, name: str = None):
-        """Reply to a message with a custom emoji (in its text, or as a
-        reaction on it) to add that emoji to this server. By default it's
-        named after the server's vanity invite (discord.gg/ima -> `ima`) —
-        pass your own name to override that."""
+        """Reply to a message with up to 50 custom emojis (in its text,
+        and/or as reactions on it) to add all of them to this server in one
+        go. By default each is named after the server's vanity invite
+        (discord.gg/ima -> `ima`, `ima2`, `ima3`, ...) — pass your own name
+        to use that as the base instead."""
         ref = ctx.message.reference
         if not ref:
-            return await style.err(ctx, "Reply to a message that has the emoji you want to steal.")
+            return await style.err(ctx, "Reply to a message that has the emoji(s) you want to steal.")
 
         source = ref.resolved
         if not isinstance(source, discord.Message):
@@ -337,35 +338,31 @@ class ModerationPlus(commands.Cog):
             except discord.HTTPException:
                 return await style.err(ctx, "Couldn't find the message you replied to.")
 
-        match = CUSTOM_EMOJI_RE.search(source.content or "")
-        animated = emoji_id = None
-        if match:
-            animated, emoji_id = match.group(1) == "a", match.group(3)
-        else:
-            # No emoji in the text — check for a custom emoji reaction instead.
-            for reaction in source.reactions:
-                e = reaction.emoji
-                if isinstance(e, (discord.Emoji, discord.PartialEmoji)) and getattr(e, "id", None):
-                    animated, emoji_id = e.animated, e.id
-                    break
+        # Collect every custom emoji in the message text, in order, then any
+        # custom emoji reactions not already found in the text. Dedupe by ID.
+        found: list[tuple[bool, str]] = []
+        seen: set[str] = set()
+        for m in CUSTOM_EMOJI_RE.finditer(source.content or ""):
+            animated, eid = m.group(1) == "a", m.group(3)
+            if eid not in seen:
+                seen.add(eid)
+                found.append((animated, eid))
+        for reaction in source.reactions:
+            e = reaction.emoji
+            if isinstance(e, (discord.Emoji, discord.PartialEmoji)) and getattr(e, "id", None):
+                eid = str(e.id)
+                if eid not in seen:
+                    seen.add(eid)
+                    found.append((e.animated, eid))
 
-        if emoji_id is None:
+        if not found:
             return await style.err(ctx, "I couldn't find a custom emoji in that message, or as a reaction on it.")
 
-        url = f"https://cdn.discordapp.com/emojis/{emoji_id}.{'gif' if animated else 'png'}"
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-                async with session.get(url) as resp:
-                    if resp.status != 200:
-                        return await style.err(ctx, "Couldn't download that emoji.")
-                    data = await resp.read()
-        except aiohttp.ClientError:
-            return await style.err(ctx, "Couldn't download that emoji.")
-        if len(data) > 256 * 1024:
-            return await style.err(ctx, "That emoji's image is over Discord's 256 KB limit — can't add it.")
+        if len(found) > 50:
+            return await style.err(ctx, f"That message has {len(found)} custom emojis — I can only steal up to 50 at once.")
 
         if name:
-            new_name = name
+            base = name
         else:
             vanity = ctx.guild.vanity_url_code
             if not vanity:
@@ -380,18 +377,48 @@ class ModerationPlus(commands.Cog):
                     "This server doesn't have a vanity URL set, so there's nothing to name it after — "
                     "run `,steal <name>` to give it a name yourself.",
                 )
-            new_name = vanity
+            base = vanity
 
-        new_name = re.sub(r"[^A-Za-z0-9_]", "_", new_name).strip("_") or "emoji"
-        if len(new_name) < 2:
-            new_name = (new_name + "__")[:2]
-        new_name = new_name[:32]
+        base = re.sub(r"[^A-Za-z0-9_]", "_", base).strip("_") or "emoji"
 
-        try:
-            created = await ctx.guild.create_custom_emoji(name=new_name, image=data, reason=f"{ctx.author}: steal")
-        except discord.HTTPException as exc:
-            return await style.err(ctx, f"Discord refused: {exc}")
-        await style.ok(ctx, f"Stole it — added as {created}, named `{created.name}`.")
+        added, failed = [], []
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            for i, (animated, eid) in enumerate(found, start=1):
+                suffix = "" if len(found) == 1 else str(i)
+                new_name = (base[: 32 - len(suffix)] + suffix) if suffix else base[:32]
+                if len(new_name) < 2:
+                    new_name = (new_name + "__")[:2]
+
+                url = f"https://cdn.discordapp.com/emojis/{eid}.{'gif' if animated else 'png'}"
+                try:
+                    async with session.get(url) as resp:
+                        if resp.status != 200:
+                            failed.append(f"`{eid}` (couldn't download)")
+                            continue
+                        data = await resp.read()
+                except aiohttp.ClientError:
+                    failed.append(f"`{eid}` (couldn't download)")
+                    continue
+                if len(data) > 256 * 1024:
+                    failed.append(f"`{eid}` (over 256 KB)")
+                    continue
+
+                try:
+                    created = await ctx.guild.create_custom_emoji(
+                        name=new_name, image=data, reason=f"{ctx.author}: steal"
+                    )
+                except discord.HTTPException as exc:
+                    failed.append(f"`{new_name}` ({exc})")
+                    continue
+                added.append(str(created))
+
+        if not added:
+            return await style.err(ctx, "Couldn't add any of them:\n" + "\n".join(failed))
+
+        msg = f"Stole {len(added)} emoji{'s' if len(added) != 1 else ''}: " + " ".join(added)
+        if failed:
+            msg += f"\n{len(failed)} failed: " + ", ".join(failed)
+        await style.ok(ctx, msg)
 
 
 async def setup(bot: commands.Bot):
