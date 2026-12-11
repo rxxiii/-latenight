@@ -74,8 +74,11 @@ async def get_prefix(bot: "BleedClone", message: discord.Message):
     The database/schema is NOT changed here.
     """
 
+    # "s?" always works as a second prefix, on top of the guild's configured
+    # one, specifically so the stats commands (s?u / s?m / s?t) work the
+    # same way they do on Statbot regardless of what the guild prefix is.
     if message.guild is None:
-        return commands.when_mentioned_or(DEFAULT_PREFIX)(bot, message)
+        return commands.when_mentioned_or(DEFAULT_PREFIX, "s?")(bot, message)
 
     try:
         row = await db.get_guild_config(message.guild.id)
@@ -96,7 +99,7 @@ async def get_prefix(bot: "BleedClone", message: discord.Message):
         )
         prefix = DEFAULT_PREFIX
 
-    return commands.when_mentioned_or(prefix)(bot, message)
+    return commands.when_mentioned_or(prefix, "s?")(bot, message)
 
 
 # ============================================================

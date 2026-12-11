@@ -264,6 +264,8 @@ class ServerStatsView(RangeButtons):
         embed = discord.Embed(title=f"{guild.name} — {self.category}", color=discord.Color.blurple())
 
         if self.category == "Overview":
+            lifetime_msg = await db.server_message_total(guild.id, _day_n_ago(ALL_TIME_DAYS))
+            embed.add_field(name="Server Lookback", value=f"**{lifetime_msg}** messages (all-time)", inline=False)
             total_msg = await db.server_message_total(guild.id, since_day)
             total_voice = await db.server_voice_total(guild.id, since_day)
             embed.add_field(name="Messages", value=f"**{total_msg}**", inline=True)
@@ -344,7 +346,7 @@ class Stats(commands.Cog):
         if after.channel and (before.channel is None or before.channel.id != after.channel.id):
             self._voice_sessions[key] = (after.channel.id, now)
 
-    @commands.command(name="userstats", aliases=["ustats", "su"])
+    @commands.command(name="userstats", aliases=["ustats", "su", "u"])
     async def userstats(self, ctx: commands.Context, member: discord.Member = None):
         """Show a member's message/voice activity stats — ranks, lookback
         windows, top channels, and an optional activity chart."""
@@ -353,7 +355,7 @@ class Stats(commands.Cog):
         embed, file = await view.build()
         view.message = await ctx.send(embed=embed, file=file, view=view) if file else await ctx.send(embed=embed, view=view)
 
-    @commands.command(name="serverstats", aliases=["sstats", "st"])
+    @commands.command(name="serverstats", aliases=["sstats", "st", "t", "m"])
     async def serverstats(self, ctx: commands.Context):
         """Show server-wide message/voice leaderboards — pick a category
         from the dropdown and a lookback window with the buttons."""
