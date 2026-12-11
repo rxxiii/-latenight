@@ -1352,13 +1352,16 @@ class Filter(commands.Cog):
                     # one short retry on the SAME model before giving up on it clears
                     # most of those without wasting a whole extra model slot.
                     status = None
+                    err_body = ""
                     for attempt in range(2):
                         async with session.post(url, json=payload) as response:
                             status = response.status
                             if status in (429, 503) and attempt == 0:
+                                err_body = (await response.text())[:300].replace(GEMINI_API_KEY, "***")
                                 await asyncio.sleep(1.5)
                                 continue
                             if status in (404, 429, 503):
+                                err_body = (await response.text())[:300].replace(GEMINI_API_KEY, "***")
                                 break
                             if status >= 400:
                                 body = (await response.text())[:200].replace(GEMINI_API_KEY, "***")
@@ -1373,7 +1376,7 @@ class Filter(commands.Cog):
                         break
                     # retired model / still out of quota / overloaded after the retry: try the next model
                     attempted.append(f"{model}={status}")
-                    _log.warning("Gemini model %s unavailable (HTTP %s), trying the next one", model, status)
+                    _log.warning("Gemini model %s unavailable (HTTP %s), trying the next one — body: %s", model, status, err_body)
             if data is None:
                 _log.error(
                     "Gemini scan could not complete — every model failed (%s). "
