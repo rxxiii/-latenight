@@ -430,6 +430,58 @@ class AntiraidView(discord.ui.LayoutView):
         return False
 
 
+class QuickEnableConfirmView(discord.ui.LayoutView):
+    """Confirms before Quick Enable goes live — it turns on raid mass-join
+    detection, kicking unverified bots, AND auto-kicking anyone with no
+    profile picture, immediately, for real members."""
+
+    def __init__(self, cog: "AntiRaid", guild: discord.Guild):
+        super().__init__(timeout=300)
+        self.cog = cog
+
+        container = discord.ui.Container()
+        container.add_item(discord.ui.TextDisplay(
+            "⚠️ **Quick Enable will go live immediately** for **" + guild.name + "**:\n"
+            "• Mass-join burst detection\n"
+            "• Kicking unverified bots on join\n"
+            "• Kicking anyone with **no profile picture** on join\n\n"
+            "This starts acting on real members right away. Are you sure?"
+        ))
+        self.add_item(container)
+
+        confirm_btn = discord.ui.Button(label="Yes, enable now", style=discord.ButtonStyle.danger)
+
+        async def _confirm(interaction: discord.Interaction):
+            await db.set_antiraid_config(interaction.guild.id, enabled=1, massjoin=1, avatar=1, unverifiedbot=1)
+            fresh = await db.get_antiraid_config(interaction.guild.id)
+            view = AntiraidView(self.cog, interaction.guild, fresh)
+            await interaction.response.edit_message(view=view)
+
+        confirm_btn.callback = _confirm
+
+        cancel_btn = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
+
+        async def _cancel(interaction: discord.Interaction):
+            fresh = await db.get_antiraid_config(interaction.guild.id)
+            view = AntiraidEntryView(self.cog, interaction.guild, fresh)
+            await interaction.response.edit_message(view=view)
+
+        cancel_btn.callback = _cancel
+
+        row = discord.ui.ActionRow()
+        row.add_item(confirm_btn)
+        row.add_item(cancel_btn)
+        self.add_item(row)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            return False
+        if await member_can_manage(interaction.guild, interaction.user):
+            return True
+        await interaction.response.send_message("You don't have permission to manage antiraid.", ephemeral=True)
+        return False
+
+
 class AntiraidEntryView(discord.ui.LayoutView):
     """First screen shown by `antiraid edit`: a short prompt with a button
     into the setup wizard, a one-click quick-enable, and the full menu."""
@@ -456,10 +508,11 @@ class AntiraidEntryView(discord.ui.LayoutView):
         quick_btn = discord.ui.Button(label="Quick Enable", style=discord.ButtonStyle.secondary)
 
         async def _quick(interaction: discord.Interaction):
-            await db.set_antiraid_config(interaction.guild.id, enabled=1, massjoin=1, avatar=1, unverifiedbot=1)
-            fresh = await db.get_antiraid_config(interaction.guild.id)
-            view = AntiraidView(self.cog, interaction.guild, fresh)
-            await interaction.response.edit_message(view=view)
+            # This flips four LIVE protections at once (including auto-kicking
+            # anyone with no profile picture) with real, immediate
+            # consequences for real members — worth a confirmation instead of
+            # going live the instant someone clicks it to see what it does.
+            await interaction.response.edit_message(view=QuickEnableConfirmView(self.cog, guild))
 
         quick_btn.callback = _quick
 
@@ -901,8 +954,13 @@ class AntiRaid(commands.Cog):
                 )
                 return
 
-        # No-avatar filter.
-        if config["avatar"] and member.avatar is None:
+        # No-avatar filter. `member.avatar` is only the per-SERVER avatar
+        # override, which almost nobody sets — checking that alone means
+        # nearly every real member with an ordinary global profile picture
+        # (just no server-specific one) gets treated as "no avatar" and
+        # punished. Compare against the actual generated default avatar
+        # instead, which is what "no profile picture at all" really means.
+        if config["avatar"] and member.display_avatar == member.default_avatar:
             await self._punish_join(member, config["avatar_action"], "Antiraid: no profile picture")
             return
 
