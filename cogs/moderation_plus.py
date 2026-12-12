@@ -123,9 +123,18 @@ class ModerationPlus(commands.Cog):
 
     # ---------- voice ----------
 
+    # NOTE: these three use has_guild_permissions / bot_has_guild_permissions,
+    # NOT has_permissions / bot_has_permissions. move_members is a voice-only
+    # permission, and discord.py's TextChannel.permissions_for() unconditionally
+    # strips every voice permission from the result (even for an Administrator)
+    # since text channels have no voice permissions to speak of. Since these
+    # commands are always typed in a text channel, the channel-resolved check
+    # (has_permissions/bot_has_permissions) would ALWAYS fail here regardless
+    # of the bot's or author's real permissions. has_guild_permissions checks
+    # guild_permissions directly, which isn't affected by this.
     @commands.command(name="drag")
-    @commands.has_permissions(move_members=True)
-    @commands.bot_has_permissions(move_members=True)
+    @commands.has_guild_permissions(move_members=True)
+    @commands.bot_has_guild_permissions(move_members=True)
     async def drag(self, ctx: commands.Context, member: discord.Member, channel: discord.VoiceChannel = None):
         """Move a member into a voice channel (yours by default)."""
         target = channel or (ctx.author.voice.channel if ctx.author.voice else None)
@@ -137,8 +146,8 @@ class ModerationPlus(commands.Cog):
         await style.ok(ctx, f"Moved {member.mention} to {target.mention}.")
 
     @commands.command(name="moveall")
-    @commands.has_permissions(move_members=True)
-    @commands.bot_has_permissions(move_members=True)
+    @commands.has_guild_permissions(move_members=True)
+    @commands.bot_has_guild_permissions(move_members=True)
     async def moveall(self, ctx: commands.Context, source: discord.VoiceChannel, target: discord.VoiceChannel):
         """Move everyone from one voice channel to another."""
         moved = 0
@@ -151,8 +160,8 @@ class ModerationPlus(commands.Cog):
         await style.ok(ctx, f"Moved {moved} member(s) to {target.mention}.")
 
     @commands.command(name="deport")
-    @commands.has_permissions(move_members=True)
-    @commands.bot_has_permissions(move_members=True)
+    @commands.has_guild_permissions(move_members=True)
+    @commands.bot_has_guild_permissions(move_members=True)
     async def deport(self, ctx: commands.Context, member: discord.Member):
         """Disconnect a member from voice."""
         if member.voice is None:
