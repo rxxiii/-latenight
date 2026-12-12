@@ -135,15 +135,31 @@ class ModerationPlus(commands.Cog):
     @commands.command(name="drag")
     @commands.has_guild_permissions(move_members=True)
     @commands.bot_has_guild_permissions(move_members=True)
-    async def drag(self, ctx: commands.Context, member: discord.Member, channel: discord.VoiceChannel = None):
-        """Move a member into a voice channel (yours by default)."""
+    async def drag(self, ctx: commands.Context, members: commands.Greedy[discord.Member], channel: discord.VoiceChannel = None):
+        """Move one or more members into a voice channel (yours by default)."""
+        if not members:
+            return await ctx.send("Mention at least one member to drag.")
         target = channel or (ctx.author.voice.channel if ctx.author.voice else None)
         if target is None:
             return await ctx.send("Join a voice channel or name one.")
-        if member.voice is None:
-            return await ctx.send(f"{member.display_name} isn't in a voice channel.")
-        await member.move_to(target, reason=f"{ctx.author}: drag")
-        await style.ok(ctx, f"Moved {member.mention} to {target.mention}.")
+        moved, skipped = [], []
+        for member in members:
+            if member.voice is None:
+                skipped.append(member.display_name)
+                continue
+            try:
+                await member.move_to(target, reason=f"{ctx.author}: drag")
+                moved.append(member.mention)
+            except discord.HTTPException:
+                skipped.append(member.display_name)
+        if not moved:
+            return await ctx.send(
+                f"Nobody was moved — not in voice: {', '.join(skipped)}." if skipped else "Nobody was moved."
+            )
+        text = f"Moved {', '.join(moved)} to {target.mention}."
+        if skipped:
+            text += f" Not in voice (skipped): {', '.join(skipped)}."
+        await style.ok(ctx, text)
 
     @commands.command(name="moveall")
     @commands.has_guild_permissions(move_members=True)
