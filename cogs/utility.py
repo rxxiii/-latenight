@@ -120,6 +120,26 @@ class Utility(commands.Cog):
         embed.set_image(url=member.guild_avatar.url)
         await ctx.send(embed=embed, allowed_mentions=_no_role_pings())
 
+    @commands.command(name="botperms", description="Diagnostic: show what the bot's cache thinks its roles/permissions are.")
+    async def botperms(self, ctx: commands.Context):
+        # For debugging the "bot has Administrator in Discord's UI but a
+        # permission check still fails" case — shows the bot's actual
+        # cached role list and whether discord.py's own permission
+        # resolution currently sees administrator, straight from the live
+        # gateway cache rather than guessing.
+        me = ctx.guild.me
+        roles = [f"{r.name} (id={r.id}, perms_value={r.permissions.value})" for r in me.roles if not r.is_default()]
+        guild_admin = me.guild_permissions.administrator
+        channel_perms = ctx.channel.permissions_for(me)
+        lines = [
+            f"Bot's roles: {', '.join(roles) if roles else '(none besides @everyone)'}",
+            f"guild_permissions.administrator: {guild_admin}",
+            f"This channel's permissions_for(bot).administrator: {channel_perms.administrator}",
+            f"This channel's permissions_for(bot).move_members: {channel_perms.move_members}",
+            f"Top role position: {me.top_role.name} (position {me.top_role.position})",
+        ]
+        await ctx.send("```\n" + "\n".join(lines) + "\n```")
+
     @commands.command(name="banner", description="Show a member's profile banner.")
     async def banner(self, ctx: commands.Context, member: discord.Member = None):
         member = member or ctx.author
