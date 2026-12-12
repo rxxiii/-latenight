@@ -131,12 +131,21 @@ class Utility(commands.Cog):
         roles = [f"{r.name} (id={r.id}, perms_value={r.permissions.value})" for r in me.roles if not r.is_default()]
         guild_admin = me.guild_permissions.administrator
         channel_perms = ctx.channel.permissions_for(me)
+        # Locally, Permissions(role_value).administrator == True ALWAYS implies
+        # .move_members == True too (administrator short-circuits to
+        # Permissions.all() before any overwrite is even considered) — so if
+        # production disagrees, the discord.py build actually running here is
+        # the thing to check first, not the Discord-side role config.
         lines = [
+            f"discord.py version (this running process): {discord.__version__}",
             f"Bot's roles: {', '.join(roles) if roles else '(none besides @everyone)'}",
             f"guild_permissions.administrator: {guild_admin}",
+            f"guild_permissions.move_members: {me.guild_permissions.move_members}",
             f"This channel's permissions_for(bot).administrator: {channel_perms.administrator}",
             f"This channel's permissions_for(bot).move_members: {channel_perms.move_members}",
+            f"Permissions.all().move_members (sanity check, should be True): {discord.Permissions.all().move_members}",
             f"Top role position: {me.top_role.name} (position {me.top_role.position})",
+            f"Channel type: {type(ctx.channel).__name__}",
         ]
         await ctx.send("```\n" + "\n".join(lines) + "\n```")
 
