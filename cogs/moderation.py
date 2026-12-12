@@ -458,6 +458,51 @@ class Moderation(commands.Cog):
             msg = await ctx.send(f"🧹 Deleted {len(deleted)} messages.")
             await msg.delete(delay=4)
 
+    @commands.hybrid_command(
+        name="clearuser", aliases=["c"],
+        description="Delete every message from a member in this channel.",
+    )
+    @fake_or_real_permission("manage_messages")
+    @commands.bot_has_permissions(manage_messages=True, read_message_history=True)
+    @app_commands.describe(member="The member whose messages to delete in this channel")
+    async def clearuser(self, ctx: commands.Context, member: discord.Member):
+        # Not using purge(limit=...)'s own loop here: purge's limit caps how
+        # many messages it SCANS, and its return value is only the ones that
+        # matched and got deleted — so "stop once a batch deletes fewer than
+        # the limit" doesn't actually mean "reached the start of the
+        # channel" (a channel can easily go 1000 messages between two of
+        # this member's messages). Walking the full history directly and
+        # batching into Discord's real bulk-delete limit (100, under 14 days
+        # old) is what actually guarantees "every message", matching what
+        # was asked for.
+        if ctx.interaction:
+            await ctx.interaction.response.defer(ephemeral=True)
+        total = 0
+        batch: list[discord.Message] = []
+        cutoff = discord.utils.utcnow() - datetime.timedelta(days=14)
+        reason = f"clearuser by {ctx.author} ({ctx.author.id})"
+        async for msg in ctx.channel.history(limit=None):
+            if msg.author.id != member.id:
+                continue
+            if msg.created_at > cutoff:
+                batch.append(msg)
+                if len(batch) == 100:
+                    await ctx.channel.delete_messages(batch, reason=reason)
+                    total += len(batch)
+                    batch = []
+            else:
+                await msg.delete(reason=reason)
+                total += 1
+        if batch:
+            await ctx.channel.delete_messages(batch, reason=reason)
+            total += len(batch)
+        text = f"🧹 Deleted {total} message(s) from {member.mention} in this channel."
+        if ctx.interaction:
+            await ctx.interaction.followup.send(text, ephemeral=True)
+        else:
+            msg = await ctx.send(text)
+            await msg.delete(delay=5)
+
     # ---------- lock / unlock / slowmode ----------
 
     async def _lock_roles(self, guild: discord.Guild):
