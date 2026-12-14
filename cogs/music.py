@@ -19,6 +19,29 @@ SPOTIFY_TRACK_RE = re.compile(r"open\.spotify\.com/track/([a-zA-Z0-9]+)")
 SPOTIFY_PLAYLIST_RE = re.compile(r"open\.spotify\.com/playlist/([a-zA-Z0-9]+)")
 SPOTIFY_ALBUM_RE = re.compile(r"open\.spotify\.com/album/([a-zA-Z0-9]+)")
 
+# Strips YouTube-title noise that hurts a SoundCloud search match: parenthetical/
+# bracketed tags like "(Official Audio)", "[Official Music Video]", "(Lyrics)",
+# plus trailing "ft./feat./prod." credits. Used only for the SoundCloud fallback
+# query - the real YouTube title is still shown to the user and stored on Track.
+_TITLE_NOISE_RE = re.compile(
+    r"""
+    \s*[\(\[]\s*
+        (?:official\s*)?
+        (?:music\s*)?
+        (?:audio|video|lyrics?|visualizer|m/?v|hq|hd|explicit|clean)
+        [^\)\]]*
+    [\)\]]
+    |
+    \b(?:ft\.?|feat\.?|prod\.?)\s+.*$
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _soundcloud_query(title: str) -> str:
+    cleaned = _TITLE_NOISE_RE.sub("", title).strip(" -–")
+    return cleaned or title
+
 import logging
 from cogs import style
 _log = logging.getLogger("bleedclone")
@@ -479,7 +502,7 @@ class Music(commands.Cog):
             # from SoundCloud, which doesn't require a login.
             # Look at several results: the top SoundCloud hit is often a DRM-protected
             # (Go+) preview that can't be streamed, so skip those and take the first playable one.
-            info = await self._extract(f"scsearch6:{track.title}", {"ignoreerrors": True})
+            info = await self._extract(f"scsearch6:{_soundcloud_query(track.title)}", {"ignoreerrors": True})
             if info and "entries" in info:
                 info = next(
                     (entry for entry in (info["entries"] or []) if entry and entry.get("url")),
