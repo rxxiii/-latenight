@@ -32,10 +32,16 @@ YDL_OPTS = {
     # Do not hide extraction errors: the caller needs to know when YouTube
     # has returned LOGIN_REQUIRED / 429 instead of silently returning None.
     "ignoreerrors": False,
-    "retries": 3,
-    "fragment_retries": 3,
-    "extractor_retries": 2,
-    "socket_timeout": 15,
+    # Kept low on purpose: when YouTube is going to block us, we want to find
+    # that out and fall back to SoundCloud in a few seconds, not retry for
+    # minutes. With multiple player clients configured (YT_PLAYER_CLIENTS),
+    # yt-dlp tries each one, so retries/extractor_retries multiply against
+    # every client in the list - a hang here is the queue looking "stuck"
+    # to the user with no error message for 1-3 minutes.
+    "retries": 1,
+    "fragment_retries": 1,
+    "extractor_retries": 1,
+    "socket_timeout": 8,
 }
 
 # Temporary diagnostic switch: set YT_DLP_VERBOSE=true on Railway to get
@@ -391,9 +397,16 @@ class Music(commands.Cog):
 
             loop = asyncio.get_running_loop()
             try:
-                return await asyncio.wait_for(loop.run_in_executor(None, run), timeout=60)
+                return await asyncio.wait_for(loop.run_in_executor(None, run), timeout=25)
             except asyncio.TimeoutError as exc:
-                raise RuntimeError("YouTube took too long to respond. Try again.") from exc
+                # YouTubeBlocked (not a plain RuntimeError) so _refresh_stream_url's
+                # fallback still kicks in and tries SoundCloud instead of just
+                # reporting failure - a slow/stalled YouTube response shouldn't
+                # leave the queue stuck with no audio when SoundCloud could serve
+                # the same song.
+                if is_youtube:
+                    raise YouTubeBlocked("YouTube took too long to respond.") from exc
+                raise RuntimeError("SoundCloud took too long to respond. Try again.") from exc
             except Exception as exc:
                 if not is_youtube:
                     raise RuntimeError(f"SoundCloud lookup failed: {str(exc)[:200]}") from exc
