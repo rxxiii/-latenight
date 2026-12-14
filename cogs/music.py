@@ -38,6 +38,15 @@ YDL_OPTS = {
     "socket_timeout": 15,
 }
 
+# Temporary diagnostic switch: set YT_DLP_VERBOSE=true on Railway to get
+# yt-dlp's full debug output (including PO Token provider negotiation) in
+# the deploy logs for the next play attempt. Turn back off once done —
+# this is noisy and not meant to stay on.
+if os.getenv("YT_DLP_VERBOSE", "").strip().lower() == "true":
+    YDL_OPTS["quiet"] = False
+    YDL_OPTS["no_warnings"] = False
+    YDL_OPTS["verbose"] = True
+
 # Optional: pick which YouTube clients yt-dlp tries, e.g. YT_PLAYER_CLIENTS=tv,web_safari,mweb
 # (default = whatever your yt-dlp version picks). Handy if one client gets blocked.
 _clients = [c.strip() for c in os.getenv("YT_PLAYER_CLIENTS", "").split(",") if c.strip()]
