@@ -18,6 +18,11 @@ from cogs import style
 _log = logging.getLogger("bleedclone")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+# Separate on/off switch from the key itself, so Gemini scanning can be toggled
+# off temporarily without touching (and risking losing) the actual key value
+# in Railway. Set GEMINI_SCAN_ENABLED=false to disable; unset/anything else = on.
+# Shared convention with cogs/filter.py's identical toggle.
+GEMINI_SCAN_ENABLED = os.getenv("GEMINI_SCAN_ENABLED", "true").strip().lower() != "false"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 # Tried in order; this cog used to hardcode a single model with no fallback at
 # all, so one quota/outage on that one model silently disabled scanning
@@ -495,7 +500,7 @@ class ContentFilter(commands.Cog):
             await self._scan_message(after)
 
     async def _scan_message(self, message: discord.Message):
-        if message.author.bot or message.guild is None or not GEMINI_API_KEY:
+        if message.author.bot or message.guild is None or not GEMINI_API_KEY or not GEMINI_SCAN_ENABLED:
             return
         if not message.attachments and not message.embeds:
             return

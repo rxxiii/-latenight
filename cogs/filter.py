@@ -282,6 +282,10 @@ FILTER_OPTIONS = {
 # Optional image OCR. Set GEMINI_API_KEY in the deployment environment to
 # enable checking text embedded inside uploaded images/GIFs.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+# Separate on/off switch from the key itself, so Gemini scanning can be toggled
+# off temporarily without touching (and risking losing) the actual key value
+# in Railway. Set GEMINI_SCAN_ENABLED=false to disable; unset/anything else = on.
+GEMINI_SCAN_ENABLED = os.getenv("GEMINI_SCAN_ENABLED", "true").strip().lower() != "false"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 # Tried in order if a model is retired (HTTP 404); the first one that works is remembered.
 # gemini-2.5-flash-lite has been retired by Google (confirmed via live HTTP 404s
@@ -1317,7 +1321,7 @@ class Filter(commands.Cog):
         OCR is optional: if GEMINI_API_KEY is not configured, the normal text
         filter continues to work without making an external request.
         """
-        if not GEMINI_API_KEY:
+        if not GEMINI_API_KEY or not GEMINI_SCAN_ENABLED:
             return ""
 
         content_type = (attachment.content_type or "").lower()
@@ -1362,7 +1366,7 @@ class Filter(commands.Cog):
         treated as flagged (OTHER_BLOCKED) instead of silently passing it.
         """
         items = [(b, m) for b, m in items if b]
-        if not GEMINI_API_KEY or not items:
+        if not GEMINI_API_KEY or not GEMINI_SCAN_ENABLED or not items:
             return ""
         try:
             what = "image" if len(items) == 1 else "set of frames from one animation"
@@ -1569,7 +1573,7 @@ class Filter(commands.Cog):
     ) -> tuple[str, str] | None:
         """OCR image attachments: blocked words via the bypass-resistant matcher, and
         (optionally) nudity/gore. Returns ('word', w) / ('nsfw', category) / None."""
-        if not message.attachments or not GEMINI_API_KEY or not (filter_words or nsfw):
+        if not message.attachments or not GEMINI_API_KEY or not GEMINI_SCAN_ENABLED or not (filter_words or nsfw):
             return None
 
         scan_failed = False
@@ -1712,7 +1716,7 @@ class Filter(commands.Cog):
                 if hit:
                     return "word", hit
 
-        if not (GEMINI_API_KEY and sources and (nsfw or (use_ocr and words))):
+        if not (GEMINI_API_KEY and GEMINI_SCAN_ENABLED and sources and (nsfw or (use_ocr and words))):
             return None
 
         scan_failed = False
