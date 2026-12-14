@@ -69,7 +69,6 @@ else:
 
 FFMPEG_OPTIONS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-    "options": "-vn -ar 48000 -ac 2 -b:a 192k",
 }
 
 # name -> (ffmpeg audio filter, short description)
@@ -119,6 +118,11 @@ class Track:
         self.note: str | None = None  # one-off message to show when this track starts
         self.http_headers: dict = {}  # headers yt-dlp says the stream needs
         self.force_soundcloud = False  # YouTube stream was refused (403): use SoundCloud
+        # The resolved stream's audio codec (e.g. "opus", "mp4a.40.2"), set by
+        # _refresh_stream_url. Lets _start_playing remux an already-opus
+        # stream straight through to Discord (zero re-encoding) instead of
+        # always decoding to PCM and re-encoding — see _start_playing.
+        self.acodec: str | None = None
 
 
 class GuildMusicState:
@@ -128,7 +132,7 @@ class GuildMusicState:
         self.current: Track | None = None
         self.voice_client: discord.VoiceClient | None = None
         self.volume = 1.0  # 1.0 = 100%
-        self.audio_source: discord.PCMVolumeTransformer | None = None
+        self.audio_source: discord.FFmpegOpusAudio | None = None
         self.eq_filter = ""  # current ffmpeg audio filter, "" = flat
         self.eq_name = "Flat"
         # Bumped whenever we stop playback on purpose (EQ restart, disconnect) so the
@@ -453,12 +457,14 @@ class Music(commands.Cog):
             track.url = info.get("webpage_url") or track.url
             track.note = f"ℹ️ YouTube is blocking this host, so **{track.title}** is playing from SoundCloud."
             track.http_headers = info.get("http_headers") or {}
+            track.acodec = info.get("acodec")
             return info["url"]
         if info and "entries" in info:
             info = next((entry for entry in (info["entries"] or []) if entry), None)
         if not info or not info.get("url"):
             raise RuntimeError("YouTube did not return a playable audio stream.")
         track.http_headers = info.get("http_headers") or {}
+        track.acodec = info.get("acodec")
         return info["url"]
 
     # ---------- playback ----------
@@ -521,13 +527,38 @@ class Music(commands.Cog):
             hdrs = "".join(f"{k}: {v}\r\n" for k, v in track.http_headers.items() if "\n" not in str(v))
             before_options = f'-headers "{hdrs}" ' + before_options
 
-        options = "-vn"
-        if state.eq_filter:
-            options += f' -af "{state.eq_filter}"'
+        try:
+            kbps = max(64, min(int((vc.channel.bitrate or 96000) // 1000), 510))
+        except Exception:
+            kbps = 96
 
-        source = discord.PCMVolumeTransformer(
-            discord.FFmpegPCMAudio(stream_url, before_options=before_options, options=options),
-            volume=state.volume,
+        # Volume and EQ both need ffmpeg to actually decode and re-encode the
+        # audio. When neither is active AND the source is already Opus (true
+        # for YouTube's normal bestaudio stream), skip re-encoding entirely:
+        # remux the original Opus packets straight into the Ogg container
+        # Discord wants ("-c:a copy"), so the audio Discord receives is a
+        # bit-for-bit match of what YouTube/SoundCloud served — no decode,
+        # no lossy re-encode, no quality lost to a second generation of
+        # compression. This is the main lever for audio quality here; the
+        # previous pipeline always decoded to PCM and had Discord's own
+        # encoder re-compress it, even at 100% volume with no EQ.
+        filters = []
+        if abs(state.volume - 1.0) > 1e-6:
+            filters.append(f"volume={state.volume:.3f}")
+        if state.eq_filter:
+            filters.append(state.eq_filter)
+        can_copy = not filters and (track.acodec or "").lower().startswith("opus")
+
+        options = "-vn"
+        if filters:
+            options += f' -af "{",".join(filters)}"'
+
+        source = discord.FFmpegOpusAudio(
+            stream_url,
+            bitrate=kbps,
+            codec="copy" if can_copy else "libopus",
+            before_options=before_options,
+            options=options,
         )
         state.audio_source = source
         state.position = seek
@@ -558,23 +589,11 @@ class Music(commands.Cog):
             state.generation += 1  # the source being replaced must not advance the queue
             generation = state.generation
             vc.stop()
-        # Best Opus settings Discord allows: use the voice channel's full bitrate (the server
-        # boost level sets the cap), tune the encoder for music, and keep packet-loss
-        # compensation low (discord.py's default of 15% wastes bits on error protection).
-        try:
-            kbps = max(64, min(int((vc.channel.bitrate or 96000) // 1000), 510))
-        except Exception:
-            kbps = 96
-        vc.play(
-            source,
-            after=after_playing,
-            application="audio",
-            bitrate=kbps,
-            fec=True,
-            expected_packet_loss=0.02,
-            bandwidth="full",
-            signal_type="music",
-        )
+        # source is always an already-Opus FFmpegOpusAudio now (copy or
+        # libopus re-encode — see above), so discord.py skips its own
+        # encoder entirely; the encoder-tuning kwargs play() accepts are
+        # only used for a raw-PCM source and would be silently ignored here.
+        vc.play(source, after=after_playing)
         if seek <= 0:
             await self._notify(state, f"▶️ Now playing **{track.title}**")
 
@@ -809,8 +828,12 @@ class Music(commands.Cog):
     async def volume(self, ctx: commands.Context, percent: commands.Range[int, 0, 200]):
         state = self.get_state(ctx.guild.id)
         state.volume = percent / 100
-        if state.audio_source:
-            state.audio_source.volume = state.volume
+        # Volume is now an ffmpeg filter (needed to get the zero-re-encode
+        # "copy" path at 100%/flat EQ — see _start_playing), not a live
+        # Python-side multiplier, so changing it means restarting the
+        # track at the current position, same as an EQ change does.
+        if state.voice_client and (state.voice_client.is_playing() or state.voice_client.is_paused()):
+            await self._restart_current_track(ctx.guild)
         await ctx.send(f"🔊 Volume set to **{percent}%**.")
 
     @commands.hybrid_command(name="equalizer", aliases=["eq"], description="Adjust the audio equalizer for the current track.")
