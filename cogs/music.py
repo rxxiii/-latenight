@@ -59,7 +59,16 @@ SEARCH_OPTS_EXTRA = {"extract_flat": "in_playlist"}
 
 # Optional authenticated YouTube cookies. Never hard-code cookies in the source.
 # On Railway, set YOUTUBE_COOKIES_B64 to a base64-encoded Netscape cookies.txt file.
-_COOKIE_B64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip()
+#
+# Separate on/off switch from the cookie value itself, same pattern as the
+# GEMINI_SCAN_ENABLED / OPENAI_FALLBACK_ENABLED toggles: a rotated/expired
+# cookie is worse than no cookie at all (YouTube sees a session that claims
+# to be logged in, fails that check, and returns LOGIN_REQUIRED for every
+# client — harder failure than the anonymous + PO-token path). Set
+# YOUTUBE_COOKIES_ENABLED=false to stop sending the stored cookie without
+# clearing YOUTUBE_COOKIES_B64 itself; unset/anything else = on.
+YOUTUBE_COOKIES_ENABLED = os.getenv("YOUTUBE_COOKIES_ENABLED", "true").strip().lower() != "false"
+_COOKIE_B64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip() if YOUTUBE_COOKIES_ENABLED else ""
 if _COOKIE_B64:
     try:
         _cookie_path = "/tmp/youtube_cookies.txt"
@@ -73,6 +82,8 @@ if _COOKIE_B64:
     except Exception as _exc:
         # Keep anonymous extraction available if the optional cookie secret is invalid.
         _log.warning(f"[music] YOUTUBE_COOKIES_B64 is set but could not be used: {_exc}")
+elif not YOUTUBE_COOKIES_ENABLED:
+    _log.warning("[music] YOUTUBE_COOKIES_ENABLED=false; ignoring stored cookie, using anonymous YouTube access.")
 else:
     _log.warning("[music] No YOUTUBE_COOKIES_B64 set; using anonymous YouTube access.")
 
