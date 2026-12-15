@@ -172,6 +172,13 @@ class Track:
         # stream straight through to Discord (zero re-encoding) instead of
         # always decoding to PCM and re-encoding — see _start_playing.
         self.acodec: str | None = None
+        # The resolved stream's protocol (e.g. "https", "m3u8_native"). An
+        # HLS-packaged Opus stream (SoundCloud serves these) can't be
+        # "-c:a copy" remuxed straight into an Ogg/Opus container the way a
+        # YouTube progressive WebM/Opus stream can - ffmpeg fails immediately
+        # with "Unsupported codec id in stream 0". Only allow the zero-cost
+        # copy path for a non-HLS source - see _start_playing.
+        self.protocol: str | None = None
 
 
 class GuildMusicState:
@@ -514,6 +521,7 @@ class Music(commands.Cog):
             track.note = f"ℹ️ YouTube is blocking this host, so **{track.title}** is playing from SoundCloud."
             track.http_headers = info.get("http_headers") or {}
             track.acodec = info.get("acodec")
+            track.protocol = info.get("protocol")
             return info["url"]
         if info and "entries" in info:
             info = next((entry for entry in (info["entries"] or []) if entry), None)
@@ -521,6 +529,7 @@ class Music(commands.Cog):
             raise RuntimeError("YouTube did not return a playable audio stream.")
         track.http_headers = info.get("http_headers") or {}
         track.acodec = info.get("acodec")
+        track.protocol = info.get("protocol")
         return info["url"]
 
     # ---------- playback ----------
@@ -603,7 +612,8 @@ class Music(commands.Cog):
             filters.append(f"volume={state.volume:.3f}")
         if state.eq_filter:
             filters.append(state.eq_filter)
-        can_copy = not filters and (track.acodec or "").lower().startswith("opus")
+        is_hls = (track.protocol or "").lower().startswith("m3u8")
+        can_copy = not filters and not is_hls and (track.acodec or "").lower().startswith("opus")
 
         options = "-vn"
         if filters:
