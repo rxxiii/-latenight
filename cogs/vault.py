@@ -735,54 +735,30 @@ class Vault(commands.Cog):
                 file=discord.File(io.BytesIO("\n".join(str(u) for u in users).encode()), filename="notify_list.txt"))
         await ctx.send(f"🔔 **{len(users)}** opted in:\n{text}", allowed_mentions=discord.AllowedMentions.none())
 
-    @notify.command(name="add", description="[Bot owner] Add members who asked to join the notify list (comma-separated, max 25).")
+    @notify.command(name="add", description="[Bot owner] Add user IDs to the notify list (comma-separated, max 1500).")
     @commands.is_owner()
-    @app_commands.describe(members="Member IDs or mentions, separated by commas")
+    @app_commands.describe(members="User IDs or mentions, separated by commas")
     async def notify_add(self, ctx: commands.Context, *, members: str):
         ids = list(dict.fromkeys(int(x) for x in re.findall(r"\d{15,20}", members)))
         if not ids:
-            return await ctx.send("Give me member IDs or mentions, separated by commas.")
+            return await ctx.send("Give me user IDs or mentions, separated by commas.")
         if len(ids) > 1500:
-            return await ctx.send("Add at most 25 at a time — and only people who've asked to be on the list. "
+            return await ctx.send("Add at most 1500 at a time — and only people who've asked to be on the list. "
                                   "For everyone else, use the 🔔 opt-in button (`notify setup`).")
-        # A cache-miss ID now falls through to a real fetch_member() API call
-        # (see below), and with enough of those in one batch this can take
-        # well past Discord's 3-second interaction window and well past
-        # fetch_member's own per-route rate limit. Defer first so a slash
-        # invocation doesn't show "the application did not respond" while
-        # this is still working through the list; prefix invocations don't
-        # have that 3-second clock, so leave them alone.
         await ctx.defer() if ctx.interaction else None
         await db.set_notify_config(ctx.guild.id, ctx.guild.owner_id, ctx.guild.name)
         have = set(await db.notify_list(ctx.guild.id))
-        added, already, missing = [], [], []
+        added, already = [], []
         for uid in ids:
-            member = ctx.guild.get_member(uid)
-            if member is None:
-                # Not in the local member cache - this does NOT mean they've left
-                # the server. The cache can be incomplete right after a restart
-                # (chunking still catching up) or for a member Discord just never
-                # handed us gateway events for. Confirm against the API itself
-                # before telling the owner someone "isn't in this server" - a
-                # cache miss is not proof of that.
-                try:
-                    member = await ctx.guild.fetch_member(uid)
-                except discord.NotFound:
-                    member = None
-                except discord.HTTPException:
-                    member = None
-            if member is None:
-                missing.append(uid)
-            elif uid in have:
+            if uid in have:
                 already.append(uid)
             else:
                 await db.notify_toggle(ctx.guild.id, uid)
                 added.append(uid)
+        await db.commit()
         parts = [f"✅ Added **{len(added)}**."]
         if already:
             parts.append(f"{len(already)} already on the list.")
-        if missing:
-            parts.append(f"{len(missing)} aren't in this server: " + ", ".join(f"`{m}`" for m in missing[:10]))
         parts.append("Only add people who've asked to be on it.")
         await ctx.send(" ".join(parts))
 
