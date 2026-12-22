@@ -745,6 +745,14 @@ class Vault(commands.Cog):
         if len(ids) > 1500:
             return await ctx.send("Add at most 25 at a time — and only people who've asked to be on the list. "
                                   "For everyone else, use the 🔔 opt-in button (`notify setup`).")
+        # A cache-miss ID now falls through to a real fetch_member() API call
+        # (see below), and with enough of those in one batch this can take
+        # well past Discord's 3-second interaction window and well past
+        # fetch_member's own per-route rate limit. Defer first so a slash
+        # invocation doesn't show "the application did not respond" while
+        # this is still working through the list; prefix invocations don't
+        # have that 3-second clock, so leave them alone.
+        await ctx.defer() if ctx.interaction else None
         await db.set_notify_config(ctx.guild.id, ctx.guild.owner_id, ctx.guild.name)
         have = set(await db.notify_list(ctx.guild.id))
         added, already, missing = [], [], []
