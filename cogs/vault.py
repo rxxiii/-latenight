@@ -742,14 +742,28 @@ class Vault(commands.Cog):
         ids = list(dict.fromkeys(int(x) for x in re.findall(r"\d{15,20}", members)))
         if not ids:
             return await ctx.send("Give me member IDs or mentions, separated by commas.")
-        if len(ids) > 1500:
+        if len(ids) > 25:
             return await ctx.send("Add at most 25 at a time — and only people who've asked to be on the list. "
                                   "For everyone else, use the 🔔 opt-in button (`notify setup`).")
         await db.set_notify_config(ctx.guild.id, ctx.guild.owner_id, ctx.guild.name)
         have = set(await db.notify_list(ctx.guild.id))
         added, already, missing = [], [], []
         for uid in ids:
-            if ctx.guild.get_member(uid) is None:
+            member = ctx.guild.get_member(uid)
+            if member is None:
+                # Not in the local member cache - this does NOT mean they've left
+                # the server. The cache can be incomplete right after a restart
+                # (chunking still catching up) or for a member Discord just never
+                # handed us gateway events for. Confirm against the API itself
+                # before telling the owner someone "isn't in this server" - a
+                # cache miss is not proof of that.
+                try:
+                    member = await ctx.guild.fetch_member(uid)
+                except discord.NotFound:
+                    member = None
+                except discord.HTTPException:
+                    member = None
+            if member is None:
                 missing.append(uid)
             elif uid in have:
                 already.append(uid)
