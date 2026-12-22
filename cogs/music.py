@@ -622,7 +622,9 @@ class Music(commands.Cog):
         source = discord.FFmpegOpusAudio(
             stream_url,
             bitrate=kbps,
-            codec="copy" if can_copy else "libopus",
+            # Must be None to re-encode: discord.py turns "libopus" (and "opus")
+            # into "-c:a copy".
+            codec="copy" if can_copy else None,
             before_options=before_options,
             options=options,
         )
